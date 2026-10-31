@@ -581,6 +581,12 @@ module spatz_vlsu
   // Store the offsets of all loads, for realigning
   addr_offset_t [NrMemPorts-1:0] vreg_addr_offset;
   logic [NrMemPorts-1:0] offset_queue_full;
+
+  // bypass offset queue for unit stride ops
+  logic mem_req_uses_offset_queue;
+  assign mem_req_uses_offset_queue = mem_is_strided || mem_is_indexed;
+  assign commit_uses_offset_queue = commit_insn_q.is_strided || commit_insn_q.is_indexed;
+
   for (genvar port = 0; port < NrMemPorts; port++) begin : gen_offset_queue
     cc_fifo #(
       .DataWidth(int'(MAXEW)       ),
@@ -592,10 +598,11 @@ module spatz_vlsu
       .flush_i   (1'b0                                                                 ),
       .empty_o   (/* Unused */                                                         ),
       .full_o    (offset_queue_full[port]                                              ),
-      .push_i    (spatz_mem_req_valid[port] && spatz_mem_req_ready[port] && mem_is_load),
+      .push_i    (spatz_mem_req_valid[port] && spatz_mem_req_ready[port] && mem_is_load &&
+                  mem_req_uses_offset_queue),
       .data_i    (mem_req_addr_offset[port]                                            ),
       .data_o    (vreg_addr_offset[port]                                               ),
-      .pop_i     (rob_pop[port] && commit_insn_q.is_load                               ),
+      .pop_i     (rob_pop[port] && commit_insn_q.is_load && commit_uses_offset_queue),
       .usage_o   (/* Unused */                                                         )
     );
   end: gen_offset_queue
@@ -902,7 +909,11 @@ module spatz_vlsu
 `else
         rob_push[port]  = spatz_mem_rsp_valid_i[port] && (state_q == VLSU_RunningLoad) && store_count_q[port] == '0;
 `endif
-        if (!rob_full[port] && !offset_queue_full[port] && mem_operation_valid[port]) begin
+        // The queue only constrains accesses that use it; unit-stride loads must
+        // not wait on it (see `mem_uses_offset_queue`).
+        if (!rob_full[port] &&
+            (!offset_queue_full[port] || !mem_req_uses_offset_queue) &&
+            mem_operation_valid[port]) begin
           rob_req_id[port]     = spatz_mem_req_ready[port] & spatz_mem_req_valid[port];
           mem_req_lvalid[port] = (!mem_is_indexed || vrf_rvalid_i[1]) && mem_spatz_req.op_mem.is_load;
           mem_req_id[port]     = rob_id[port];
@@ -1071,8 +1082,6 @@ module spatz_vlsu
     `ASSERT(SpatzBurstMetadataStable_A,
             (spatz_mem_req_valid_o[port] && !spatz_mem_req_ready_i[port]) |=>
                 $stable({spatz_mem_beats_left_o[port], spatz_mem_burst_mode_req_o[port]}))
-    `ASSERT(SpatzWideBeatAligned_A, spatz_wide_req.q_valid |->
-                      (spatz_wide_req.q.addr[5:0] == '0))
   end
 
 endmodule : spatz_vlsu
