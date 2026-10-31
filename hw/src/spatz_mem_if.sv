@@ -66,15 +66,7 @@ module spatz_mem_if #(
     logic            q_ready;
   } spatz_join_rsp_t;
 
-  // The beat window is derived: `MaxOutstanding` bursts may each have
-  // `MaxBurstBeats` beats in flight. This is the required capacity for the
-  // lane masks and the beat credits.
   localparam int unsigned BeatWindow = MaxOutstanding * MaxBurstBeats;
-  // Keep the issue FIFO at depth 2 so it stays a spill register: it is the
-  // backpressure that keeps the VLSU beat stream in lockstep with the
-  // converter's burst state (`beats_left_i`/address must match the expected
-  // next beat). A deeper FIFO lets the source run ahead, and a beat the
-  // converter declines to consume then blocks the burst it belongs to.
   localparam int unsigned GroupFifoDepth = 2;
   `ASSERT_INIT(NonzeroBeatWindow, (BeatWindow > 0))
   `ASSERT_INIT(NonzeroAxiTransactions, (MaxOutstanding > 0))
@@ -118,7 +110,11 @@ module spatz_mem_if #(
   tcdm_count_t [NrPorts-1:0] tcdm_active_count_d, tcdm_active_count_q;
 
   logic axi_request_fire, axi_response_fire;
+  logic axi_wr_fire, axi_credit_fire;
+  assign axi_credit_fire = axi_request_fire && !axi_wr_fire;
   logic axi_response_ready;
+  // Set while a write burst owns the AXI write channels (until its B).
+  logic write_busy;
 
   // Per-lane direct TCDM handshakes update the corresponding response count.
   logic [NrPorts-1:0] tcdm_request_fire;
@@ -141,7 +137,7 @@ module spatz_mem_if #(
                           axi_count_t'(fifo_valid_o && (fifo_usage_o == '0));
   assign axi_outstanding_count = axi_fifo_count + axi_count_t'(axi_active_count_q);
   assign axi_path_busy = fifo_valid_o || (fifo_usage_o != '0) ||
-                         (axi_active_count_q != '0);
+                         (axi_active_count_q != '0) || write_busy;
   assign tcdm_path_busy = |tcdm_active_count_q;
   assign fifo_valid_i = any_valid && !spatz_is_tcdm && !tcdm_path_busy &&
                         (axi_outstanding_count < axi_count_t'(BeatWindow));
@@ -198,7 +194,7 @@ module spatz_mem_if #(
       tcdm_active_count_d[p] = tcdm_active_count_q[p];
     end
 
-    case ({axi_request_fire, axi_response_fire})
+    case ({axi_credit_fire, axi_response_fire})
       2'b10: axi_active_count_d = axi_active_count_q + 1'b1;
       2'b01: axi_active_count_d = axi_active_count_q - 1'b1;
       default: ;
@@ -258,9 +254,11 @@ module spatz_mem_if #(
       .narrow_rsp_o(spatz_join_slv_rsp),
       .wide_req_o  (spatz_wide_req),
       .wide_rsp_i  (spatz_wide_rsp),
-      .response_ready_o(axi_response_ready),
-      .request_fire_o (axi_request_fire),
-      .response_fire_o(axi_response_fire)
+      .write_busy_i    (write_busy),
+      .rsp_mask_valid_o(axi_response_ready),
+      .request_fire_o  (axi_request_fire),
+      .wr_fire_o       (axi_wr_fire),
+      .response_fire_o (axi_response_fire)
   );
 
   tcdm_to_axi #(
@@ -282,6 +280,7 @@ module spatz_mem_if #(
       .beats_left_i(beats_left),
       .burst_mode_req_i(burst_mode_req),
       .read_rsp_ready_i(axi_response_ready),
+      .write_busy_o(write_busy),
       .axi_req_o (axi_req_o),
       .axi_rsp_i (axi_rsp_i)
   );
@@ -307,6 +306,8 @@ module spatz_mem_if #(
   end
 
   for (genvar p = 0; p < NrPorts; p++) begin : gen_assert_rsp_mutex
+    `ASSERT(SpatzWideBeatAligned_A, spatz_wide_req.q_valid |->
+                      (spatz_wide_req.q.addr[5:0] == '0))
     // all ports have same target
     `ASSERT(SpatzPortMatchesGroupTarget_A,
             spatz_req_valid_i[p] |-> (is_tcdm_addr(spatz_req_chan_i[p].addr) == spatz_is_tcdm))
