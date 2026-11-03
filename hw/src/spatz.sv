@@ -91,7 +91,8 @@ module spatz import spatz_pkg::*; import rvv_pkg::*; import fpnew_pkg::*; import
     // Memory Finished
     output logic             [1:0]            spatz_mem_finished_o,
     output logic             [1:0]            spatz_mem_str_finished_o,
-    output logic                              vlsu_insn_busy_o, // signal to stall when there are unfinished mem ops
+    // Stall while memory operations issued by the controller are unfinished.
+    output logic                              vlsu_insn_busy_o,
     // FPU memory interface interface
 `ifdef MEMPOOL_SPATZ
     output logic                              fp_lsu_mem_req_valid_o,
@@ -765,7 +766,7 @@ module spatz import spatz_pkg::*; import rvv_pkg::*; import fpnew_pkg::*; import
     .spatz_mem_req_valid_o   (spatz_mem_req_valid_o                                ),
     .spatz_mem_req_ready_i   (spatz_mem_req_ready_i                                ),
     .spatz_mem_beats_left_o  (spatz_mem_beats_left_o                               ),
-    .spatz_mem_burst_mode_req_o    (spatz_mem_burst_mode_req_o                                 ),
+    .spatz_mem_burst_mode_req_o(spatz_mem_burst_mode_req_o                         ),
     .spatz_mem_rsp_i         (spatz_mem_rsp_i                                      ),
     .spatz_mem_rsp_valid_i   (spatz_mem_rsp_valid_i                                ),
     .spatz_mem_finished_o    (spatz_mem_finished                                   ),

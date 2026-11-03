@@ -20,8 +20,8 @@ module spatz_vlsu
     parameter  type          spatz_mem_req_t    = logic,
     parameter  type          spatz_mem_rsp_t    = logic,
     // Dependant parameters. DO NOT CHANGE!
-    localparam int  unsigned IdWidth            = idx_width(NrOutstandingLoads),
-    localparam int unsigned  BurstLenWidth      = cnt_width(MaxBurstBeats)
+    localparam int unsigned  IdWidth            = idx_width(NrOutstandingLoads),
+    localparam int unsigned  BurstLenWidth      = cc_pkg::cnt_width(MaxBurstBeats)
   ) (
     input  logic                            clk_i,
     input  logic                            rst_ni,
