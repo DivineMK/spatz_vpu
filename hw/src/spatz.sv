@@ -45,8 +45,10 @@ module spatz import spatz_pkg::*; import rvv_pkg::*; import fpnew_pkg::*; import
     parameter bit                           EnableDca           = 1'b0,
     // Derived parameters. DO NOT CHANGE!
     parameter int                  unsigned NumOutstandingLoads = 8,
+    localparam int                 unsigned MaxBurstBeats       = (VLEN * 8) / (NrMemPorts * ELEN),
+    localparam int                 unsigned BurstLenWidth       = cc_pkg::cnt_width(MaxBurstBeats),
     // Fence counter capacity = max concurrent outstanding memory ops
-    localparam int                  unsigned VlsuFenceCnt       = NrMemPorts * NumOutstandingLoads,
+    localparam int                 unsigned VlsuFenceCnt        = NrMemPorts * NumOutstandingLoads,
     localparam type                         dca_req_t           = `DCA_REQ_STRUCT(N_FPU*ELEN),
     localparam type                         dca_rsp_t           = `DCA_RSP_STRUCT(N_FPU*ELEN)
   ) (
@@ -82,6 +84,8 @@ module spatz import spatz_pkg::*; import rvv_pkg::*; import fpnew_pkg::*; import
     output spatz_mem_req_t   [NrMemPorts-1:0] spatz_mem_req_o,
     output logic             [NrMemPorts-1:0] spatz_mem_req_valid_o,
     input  logic             [NrMemPorts-1:0] spatz_mem_req_ready_i,
+    output logic [NrMemPorts-1:0][BurstLenWidth-1:0] spatz_mem_beats_left_o,
+    output logic             [NrMemPorts-1:0] spatz_mem_burst_mode_req_o,
     input  spatz_mem_rsp_t   [NrMemPorts-1:0] spatz_mem_rsp_i,
     input  logic             [NrMemPorts-1:0] spatz_mem_rsp_valid_i,
     // Memory Finished
@@ -467,7 +471,6 @@ module spatz import spatz_pkg::*; import rvv_pkg::*; import fpnew_pkg::*; import
     .RegisterRsp      (RegisterRsp             ),
     .spatz_issue_req_t(spatz_issue_req_t       ),
     .spatz_issue_rsp_t(spatz_issue_rsp_t       ),
-    .spatz_rsp_t      (spatz_rsp_t             )
     .spatz_rsp_t      (spatz_rsp_t             ),
     .VlsuFenceCnt     (VlsuFenceCnt            )
   ) i_controller (
@@ -689,6 +692,10 @@ module spatz import spatz_pkg::*; import rvv_pkg::*; import fpnew_pkg::*; import
   //////////
 
 `ifdef DOUBLE_BW
+  // Burst metadata is not implemented
+  assign spatz_mem_beats_left_o = '0;
+  assign spatz_mem_burst_mode_req_o = '0;
+
   spatz_doublebw_vlsu #(
     .NrMemPorts      (NrMemPorts      ),
     .spatz_mem_req_t (spatz_mem_req_t ),
@@ -729,6 +736,7 @@ module spatz import spatz_pkg::*; import rvv_pkg::*; import fpnew_pkg::*; import
 `else
   spatz_vlsu #(
     .NrMemPorts      (NrMemPorts      ),
+    .MaxBurstBeats   (MaxBurstBeats   ),
     .spatz_mem_req_t (spatz_mem_req_t ),
     .spatz_mem_rsp_t (spatz_mem_rsp_t )
   ) i_vlsu (
@@ -756,6 +764,8 @@ module spatz import spatz_pkg::*; import rvv_pkg::*; import fpnew_pkg::*; import
     .spatz_mem_req_o         (spatz_mem_req_o                                      ),
     .spatz_mem_req_valid_o   (spatz_mem_req_valid_o                                ),
     .spatz_mem_req_ready_i   (spatz_mem_req_ready_i                                ),
+    .spatz_mem_beats_left_o  (spatz_mem_beats_left_o                               ),
+    .spatz_mem_burst_mode_req_o    (spatz_mem_burst_mode_req_o                                 ),
     .spatz_mem_rsp_i         (spatz_mem_rsp_i                                      ),
     .spatz_mem_rsp_valid_i   (spatz_mem_rsp_valid_i                                ),
     .spatz_mem_finished_o    (spatz_mem_finished                                   ),
