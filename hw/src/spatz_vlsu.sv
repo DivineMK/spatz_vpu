@@ -1066,11 +1066,13 @@ module spatz_vlsu
     $error("[spatz_vlsu] MaxBurstBeats = %d does not cover the burst length", MaxBurstBeats);
 
   for (genvar port = 0; port < NrMemPorts; port++) begin : gen_burst
-    `ASSERT(SpatzBurstMetadataCount_A,
-            spatz_mem_req_valid_o[port] |-> (spatz_mem_beats_left_o[port] != '0))
+    `ASSERT(SpatzBurstMetadataCount_A, spatz_mem_req_valid_o[port] |->
+                                          (spatz_mem_beats_left_o[port] != '0))
     `ASSERT(SpatzBurstMetadataStable_A,
             (spatz_mem_req_valid_o[port] && !spatz_mem_req_ready_i[port]) |=>
                 $stable({spatz_mem_beats_left_o[port], spatz_mem_burst_mode_req_o[port]}))
+    `ASSERT(SpatzWideBeatAligned_A, spatz_wide_req.q_valid |->
+                      (spatz_wide_req.q.addr[5:0] == '0))
   end
 
 endmodule : spatz_vlsu

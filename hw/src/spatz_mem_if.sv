@@ -14,8 +14,10 @@ module spatz_mem_if #(
     parameter int unsigned                 TcdmAddrWidth    = 12,
     parameter int unsigned                 WideDataWidth    = 512,
     parameter int unsigned                 TcdmUserWidth    = 1,
-    // AXI transaction capacity: outstanding requests handed to the converter.
+    // AXI transaction capacity handed to the converter; the beat window is
+    // derived from it.
     parameter int unsigned                 MaxOutstanding   = 4,
+    parameter int unsigned                 MaxBurstBeats    = 8,
     // Per-port TCDM request limit, matching the VLSU's ROB depth.
     parameter int unsigned                 TcdmMaxOutstanding = 4,
     parameter bit                          TCDMAliasEnable  = 1'b0,
@@ -26,9 +28,11 @@ module spatz_mem_if #(
     parameter type                         tcdm_rsp_t       = logic,
     parameter type                         axi_req_t        = logic,
     parameter type                         axi_rsp_t        = logic,
-    parameter type                         axi_ar_chan_t   = logic,
+    parameter type                         axi_ar_chan_t    = logic,
     parameter type                         wide_req_t       = logic,
-    parameter type                         wide_rsp_t       = logic
+    parameter type                         wide_rsp_t       = logic,
+    // Derived parameter
+    parameter int unsigned                 BurstLenWidth    = cc_pkg::cnt_width(MaxBurstBeats)
 ) (
     input  logic                            clk_i,
     input  logic                            rst_ni,
@@ -37,6 +41,8 @@ module spatz_mem_if #(
     input  spatz_req_chan_t [  NrPorts-1:0] spatz_req_chan_i,
     input  logic            [  NrPorts-1:0] spatz_req_valid_i,
     output logic            [  NrPorts-1:0] spatz_req_ready_o,
+    input  logic [NrPorts-1:0][BurstLenWidth-1:0] spatz_req_beats_left_i,
+    input  logic            [  NrPorts-1:0] spatz_req_burst_mode_req_i,
     output spatz_rsp_chan_t [  NrPorts-1:0] spatz_rsp_chan_o,
     output logic            [  NrPorts-1:0] spatz_rsp_valid_o,
 
@@ -60,7 +66,18 @@ module spatz_mem_if #(
     logic            q_ready;
   } spatz_join_rsp_t;
 
-  localparam int unsigned GroupFifoDepth = MaxOutstanding;
+  // The beat window is derived: `MaxOutstanding` bursts may each have
+  // `MaxBurstBeats` beats in flight. This is the required capacity for the
+  // lane masks and the beat credits.
+  localparam int unsigned BeatWindow = MaxOutstanding * MaxBurstBeats;
+  // Keep the issue FIFO at depth 2 so it stays a spill register: it is the
+  // backpressure that keeps the VLSU beat stream in lockstep with the
+  // converter's burst state (`beats_left_i`/address must match the expected
+  // next beat). A deeper FIFO lets the source run ahead, and a beat the
+  // converter declines to consume then blocks the burst it belongs to.
+  localparam int unsigned GroupFifoDepth = 2;
+  `ASSERT_INIT(NonzeroBeatWindow, (BeatWindow > 0))
+  `ASSERT_INIT(NonzeroAxiTransactions, (MaxOutstanding > 0))
   // assume every VLSU port access same path, AXI or TCDM
   localparam logic [AddrWidth-1:0] TcdmBaseMask = {AddrWidth{1'b1}} << TcdmAddrWidth;
   function automatic logic is_tcdm_addr(logic [AddrWidth-1:0] addr);
@@ -79,13 +96,6 @@ module spatz_mem_if #(
     end
   end
 
-  // Assert that all valid ports in a group agree on the destination
-  // (all AXI or all TCDM).
-  for (genvar p = 0; p < NrPorts; p++) begin : gen_assert_same_target
-    `ASSERT(SpatzPortMatchesGroupTarget_A,
-            spatz_req_valid_i[p] |-> (is_tcdm_addr(spatz_req_chan_i[p].addr) == spatz_is_tcdm))
-  end
-
   // Group-level request presence and path enables.
   logic any_valid;
   logic axi_group_ready;
@@ -96,12 +106,12 @@ module spatz_mem_if #(
   // AXI issue FIFO stores immutable groups. TCDM bypasses this queue.
   localparam int unsigned RequestChannelWidthBits = $bits(spatz_req_chan_t);
   localparam int unsigned GroupFifoDataWidthBits =
-      NrPorts * (1 + RequestChannelWidthBits);
+      NrPorts * (BurstLenWidth + 2 + RequestChannelWidthBits);
   typedef logic [GroupFifoDataWidthBits-1:0] group_fifo_data_t;
 
   typedef logic [cc_pkg::cnt_width(GroupFifoDepth)-1:0] cnt_t;
   cnt_t fifo_usage_o;
-  typedef logic [cc_pkg::cnt_width(2 * MaxOutstanding)-1:0] axi_count_t;
+  typedef logic [cc_pkg::cnt_width(2 * BeatWindow)-1:0] axi_count_t;
   axi_count_t axi_active_count_d, axi_active_count_q;
   axi_count_t axi_fifo_count, axi_outstanding_count;
   typedef logic [cc_pkg::cnt_width(TcdmMaxOutstanding)-1:0] tcdm_count_t;
@@ -119,10 +129,14 @@ module spatz_mem_if #(
   group_fifo_data_t fifo_data_o;
   logic [GroupFifoDataWidthBits-1:0] fifo_data_i;
 
-  // Decoded AXI FIFO head, used by the lane joiner.
-  logic [NrPorts*RequestChannelWidthBits-1:0] head_chan_bits;
-  spatz_req_chan_t [NrPorts-1:0] head_chan;
-  logic [NrPorts-1:0] head_lane_mask;
+  logic [NrPorts*RequestChannelWidthBits-1:0] lane_chan_bits;
+  spatz_req_chan_t [NrPorts-1:0] lane_chan;
+  logic [NrPorts-1:0] lane_mask;
+  logic [NrPorts-1:0][BurstLenWidth-1:0] lane_beats_left;
+  logic [NrPorts-1:0] lane_burst_mode_req;
+  // Reduced to what one AXI wide beat needs; named after the converter ports.
+  logic [BurstLenWidth-1:0] beats_left;
+  logic burst_mode_req;
   assign axi_fifo_count = axi_count_t'(fifo_usage_o) +
                           axi_count_t'(fifo_valid_o && (fifo_usage_o == '0));
   assign axi_outstanding_count = axi_fifo_count + axi_count_t'(axi_active_count_q);
@@ -130,14 +144,33 @@ module spatz_mem_if #(
                          (axi_active_count_q != '0);
   assign tcdm_path_busy = |tcdm_active_count_q;
   assign fifo_valid_i = any_valid && !spatz_is_tcdm && !tcdm_path_busy &&
-                        (axi_outstanding_count < axi_count_t'(MaxOutstanding));
-  assign fifo_data_i = {spatz_req_valid_i, spatz_req_chan_i};
+                        (axi_outstanding_count < axi_count_t'(BeatWindow));
+  assign fifo_data_i = {spatz_req_burst_mode_req_i, spatz_req_beats_left_i,
+                        spatz_req_valid_i, spatz_req_chan_i};
 
-  assign head_chan_bits = fifo_data_o[NrPorts*RequestChannelWidthBits-1:0];
-  assign head_chan = head_chan_bits;
-  assign head_lane_mask = fifo_data_o[NrPorts*RequestChannelWidthBits +: NrPorts];
+  // Decode the immutable AXI FIFO head into its per-lane fields.
+  assign lane_chan = fifo_data_o[NrPorts*RequestChannelWidthBits-1:0];
+  assign lane_mask = fifo_data_o[NrPorts*RequestChannelWidthBits +: NrPorts];
+  assign lane_beats_left = fifo_data_o[
+      NrPorts*RequestChannelWidthBits + NrPorts +: NrPorts*BurstLenWidth];
+  assign lane_burst_mode_req = fifo_data_o[
+      NrPorts*RequestChannelWidthBits + NrPorts + NrPorts*BurstLenWidth +: NrPorts];
+
+  always_comb begin : proc_beat_burst
+    beats_left     = '0;
+    for (int p = 0; p < NrPorts; p++) begin
+      if (lane_mask[p]) begin
+        // get max beats_left across ports, tail beats are masked by lane_mask
+        if (lane_beats_left[p] > beats_left)
+          beats_left = lane_beats_left[p];
+      end
+    end
+  end
+  // need all valid port to request burst
+  assign burst_mode_req = |lane_mask && &(~lane_mask | lane_burst_mode_req);
+
   assign axi_group_ready = fifo_ready_o && !tcdm_path_busy &&
-      (axi_outstanding_count < axi_count_t'(MaxOutstanding));
+      (axi_outstanding_count < axi_count_t'(BeatWindow));
   assign fifo_ready_i = fifo_valid_o && axi_request_fire;
 
   cc_stream_fifo_optimal_wrap #(
@@ -199,8 +232,8 @@ module spatz_mem_if #(
   spatz_join_rsp_t [NrPorts-1:0] spatz_join_slv_rsp;
   for (genvar p = 0; p < NrPorts; p++) begin : gen_join_slv
     assign spatz_join_slv_req[p] = '{
-      q:       head_chan[p],
-      q_valid: fifo_valid_o && !tcdm_path_busy && head_lane_mask[p]
+      q:       lane_chan[p],
+      q_valid: fifo_valid_o && !tcdm_path_busy && lane_mask[p]
     };
   end
 
@@ -213,7 +246,7 @@ module spatz_mem_if #(
       .NarrowDataWidth(DataWidth),
       .WideDataWidth  (WideDataWidth),
       .TcdmAddrWidth  (AddrWidth),
-      .RspMaskDepth   (MaxOutstanding),
+      .RspMaskDepth   (BeatWindow),
       .narrow_req_t   (spatz_join_req_t),
       .narrow_rsp_t   (spatz_join_rsp_t),
       .wide_req_t     (wide_req_t),
@@ -235,6 +268,7 @@ module spatz_mem_if #(
       .TcdmAddrWidth(AddrWidth),
       .AxiAddrWidth (AddrWidth),
       .MaxOutstanding(MaxOutstanding),
+      .MaxBurstLen  (MaxBurstBeats),
       .tcdm_req_t   (wide_req_t),
       .tcdm_rsp_t   (wide_rsp_t),
       .axi_req_t    (axi_req_t),
@@ -245,8 +279,8 @@ module spatz_mem_if #(
       .rst_ni,
       .tcdm_req_i(spatz_wide_req),
       .tcdm_rsp_o(spatz_wide_rsp),
-      .beats_left_i('0),
-      .burst_mode_req_i(1'b0),
+      .beats_left_i(beats_left),
+      .burst_mode_req_i(burst_mode_req),
       .read_rsp_ready_i(axi_response_ready),
       .axi_req_o (axi_req_o),
       .axi_rsp_i (axi_rsp_i)
@@ -272,11 +306,19 @@ module spatz_mem_if #(
                                                                    tcdm_rsp_i[p].p_valid;
   end
 
-  `ASSERT_INIT(NonzeroOutstandingCapacity, (MaxOutstanding > 0))
-  // only 1 path can be active at a time, AXI or TCDM
   for (genvar p = 0; p < NrPorts; p++) begin : gen_assert_rsp_mutex
+    // all ports have same target
+    `ASSERT(SpatzPortMatchesGroupTarget_A,
+            spatz_req_valid_i[p] |-> (is_tcdm_addr(spatz_req_chan_i[p].addr) == spatz_is_tcdm))
+    // only 1 path can be active at a time, AXI or TCDM
     `ASSERT(SpatzRspMutex, !(tcdm_rsp_i[p].p_valid && spatz_join_slv_rsp[p].p_valid))
     `ASSERT(SpatzTcdmResponseWhileAxiActive_A,
             (axi_active_count_q != '0) |-> !tcdm_rsp_i[p].p_valid)
+    `ASSERT(SpatzFifoBurstMetadataCount_A,
+            (fifo_valid_o && lane_mask[p] && lane_burst_mode_req[p]) |->
+                (lane_beats_left[p] != '0))
+    `ASSERT(SpatzLaneBurstModeAgrees_A, (lane_mask != '0) |->
+                  ((lane_mask & lane_burst_mode_req) == '0) ||
+                  ((lane_mask & lane_burst_mode_req) == lane_mask))
   end
 endmodule
