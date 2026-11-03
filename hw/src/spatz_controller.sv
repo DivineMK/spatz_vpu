@@ -16,6 +16,7 @@ module spatz_controller
   #(
     parameter int  unsigned NrVregfilePorts   = 1,
     parameter int  unsigned NrWritePorts      = 1,
+    parameter int  unsigned VlsuFenceCnt      = 3,
     parameter bit           RegisterRsp       = 0,
     parameter type          spatz_issue_req_t = logic,
     parameter type          spatz_issue_rsp_t = logic,
@@ -31,6 +32,12 @@ module spatz_controller
     output logic                                   rsp_valid_o,
     input  logic                                   rsp_ready_i,
     output spatz_rsp_t                             rsp_o,
+
+    // Memory fence support
+    input  logic                                   vlsu_mem_finished_i,
+    // Stall while memory operations issued by the controller are unfinished.
+    output logic                                   vlsu_insn_busy_o,
+
     // FPU untimed sidechannel
     input  roundmode_e                             fpu_rnd_mode_i,
     input  fmt_mode_t                              fpu_fmt_mode_i,
@@ -59,6 +66,7 @@ module spatz_controller
 
 // Include FF
 `include "common_cells/registers.svh"
+`include "common_cells/assertions.svh"
 
   /////////////
   // Signals //
@@ -188,6 +196,35 @@ module spatz_controller
       decoder_req_valid = 1'b1;
     end
   end // proc_decode
+
+  /////////////////////////
+  // Memory fence (FENCE) //
+  /////////////////////////
+
+  logic vlsu_mem_issue;
+  assign vlsu_mem_issue = issue_valid_i && issue_ready_o
+      && (decoder_rsp.spatz_req.ex_unit == LSU)
+      && !decoder_rsp.instr_illegal;
+
+  localparam int unsigned VlsuFenceCntWidth = $clog2(VlsuFenceCnt + 1);
+  logic [VlsuFenceCntWidth-1:0] fence_cnt_d, fence_cnt_q;
+  always_comb begin
+    fence_cnt_d = fence_cnt_q;
+    // dont change cnt if both issue and finished in same cycle
+    if (vlsu_mem_issue && vlsu_mem_finished_i) begin
+      fence_cnt_d = fence_cnt_q;
+    end else if (vlsu_mem_issue && fence_cnt_q != {VlsuFenceCntWidth{1'b1}}) begin
+      fence_cnt_d = fence_cnt_q + 1'b1;
+    end else if (vlsu_mem_finished_i && fence_cnt_q != '0) begin
+      fence_cnt_d = fence_cnt_q - 1'b1;
+    end
+  end
+  `FF(fence_cnt_q, fence_cnt_d, '0)
+
+  assign vlsu_insn_busy_o = fence_cnt_q != '0;
+
+  `ASSERT(VlsuFenceCntRollover_A, fence_cnt_q == '0 |=> fence_cnt_q != {VlsuFenceCntWidth{1'b1}},
+          clk_i, rst_ni)
 
   ////////////////////
   // Request Buffer //

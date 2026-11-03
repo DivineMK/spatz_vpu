@@ -45,6 +45,8 @@ module spatz import spatz_pkg::*; import rvv_pkg::*; import fpnew_pkg::*; import
     parameter bit                           EnableDca           = 1'b0,
     // Derived parameters. DO NOT CHANGE!
     parameter int                  unsigned NumOutstandingLoads = 8,
+    // Fence counter capacity = max concurrent outstanding memory ops
+    localparam int                  unsigned VlsuFenceCnt       = NrMemPorts * NumOutstandingLoads,
     localparam type                         dca_req_t           = `DCA_REQ_STRUCT(N_FPU*ELEN),
     localparam type                         dca_rsp_t           = `DCA_RSP_STRUCT(N_FPU*ELEN)
   ) (
@@ -85,6 +87,7 @@ module spatz import spatz_pkg::*; import rvv_pkg::*; import fpnew_pkg::*; import
     // Memory Finished
     output logic             [1:0]            spatz_mem_finished_o,
     output logic             [1:0]            spatz_mem_str_finished_o,
+    output logic                              vlsu_insn_busy_o, // signal to stall when there are unfinished mem ops
     // FPU memory interface interface
 `ifdef MEMPOOL_SPATZ
     output logic                              fp_lsu_mem_req_valid_o,
@@ -218,6 +221,9 @@ module spatz import spatz_pkg::*; import rvv_pkg::*; import fpnew_pkg::*; import
   logic spatz_mem_str_finished;
   assign spatz_mem_finished_o     = {spatz_mem_finished, fp_lsu_mem_finished};
   assign spatz_mem_str_finished_o = {spatz_mem_str_finished, fp_lsu_mem_str_finished};
+  // Memory fence: exact busy from the controller (see `vlsu_insn_busy_o` port).
+  logic vlsu_insn_busy;
+  assign vlsu_insn_busy_o = vlsu_insn_busy;
 
   /////////////////////////////
   //  Top-boundary acc bus   //
@@ -462,6 +468,8 @@ module spatz import spatz_pkg::*; import rvv_pkg::*; import fpnew_pkg::*; import
     .spatz_issue_req_t(spatz_issue_req_t       ),
     .spatz_issue_rsp_t(spatz_issue_rsp_t       ),
     .spatz_rsp_t      (spatz_rsp_t             )
+    .spatz_rsp_t      (spatz_rsp_t             ),
+    .VlsuFenceCnt     (VlsuFenceCnt            )
   ) i_controller (
     .clk_i            (clk_i           ),
     .rst_ni           (rst_ni          ),
@@ -488,6 +496,8 @@ module spatz import spatz_pkg::*; import rvv_pkg::*; import fpnew_pkg::*; import
     .vlsu_req_ready_i (vlsu_req_ready      ),
     .vlsu_rsp_valid_i (vlsu_rsp_buf_valid  ),
     .vlsu_rsp_i       (vlsu_rsp_buf        ),
+    // Memory fence
+    .vlsu_mem_finished_i(spatz_mem_finished),
     // VLSD
     .vsldu_req_ready_i(vsldu_req_ready ),
     .vsldu_rsp_valid_i(vsldu_rsp_valid ),
@@ -496,7 +506,9 @@ module spatz import spatz_pkg::*; import rvv_pkg::*; import fpnew_pkg::*; import
     .sb_id_i          (sb_buf_id         ),
     .sb_wrote_result_i(vrf_wvalid        ),
     .sb_enable_i      ({sb_we_buf, sb_re}),
-    .sb_enable_o      ({vrf_we, vrf_re}  )
+    .sb_enable_o      ({vrf_we, vrf_re}  ),
+    // Memory fence
+    .vlsu_insn_busy_o  (vlsu_insn_busy     )
   );
 
   /////////
