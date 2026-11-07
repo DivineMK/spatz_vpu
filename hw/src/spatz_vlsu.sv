@@ -15,13 +15,13 @@ module spatz_vlsu
   import cc_pkg::idx_width; #(
     parameter int unsigned   NrMemPorts         = 1,
     parameter int unsigned   NrOutstandingLoads = 8,
-    parameter int unsigned   MaxBurstBeats      = (VLEN * 8) / (NrMemPorts * ELEN),
     // Memory request
     parameter  type          spatz_mem_req_t    = logic,
     parameter  type          spatz_mem_rsp_t    = logic,
     // Dependant parameters. DO NOT CHANGE!
     localparam int unsigned  IdWidth            = idx_width(NrOutstandingLoads),
-    localparam int unsigned  BurstLenWidth      = cc_pkg::cnt_width(MaxBurstBeats)
+    localparam int unsigned  LenBeatsWidth      =
+        idx_width((MAXVL / (NrMemPorts * (ELEN / 8))) + 1)
   ) (
     input  logic                            clk_i,
     input  logic                            rst_ni,
@@ -47,8 +47,8 @@ module spatz_vlsu
     output spatz_mem_req_t [NrMemPorts-1:0] spatz_mem_req_o,
     output logic           [NrMemPorts-1:0] spatz_mem_req_valid_o,
     input  logic           [NrMemPorts-1:0] spatz_mem_req_ready_i,
-    output logic [NrMemPorts-1:0][BurstLenWidth-1:0] spatz_mem_beats_left_o,
-    output logic           [NrMemPorts-1:0] spatz_mem_burst_mode_req_o,
+    output logic [LenBeatsWidth-1:0] spatz_mem_len_beats_o,
+    output logic spatz_mem_contiguous_o,
     //  Memory Response
     input  spatz_mem_rsp_t [NrMemPorts-1:0] spatz_mem_rsp_i,
     input  logic           [NrMemPorts-1:0] spatz_mem_rsp_valid_i,
@@ -237,8 +237,6 @@ module spatz_vlsu
   // Is the memory operation valid and are we at the last one?
   logic [NrMemPorts-1:0] mem_operation_valid;
   logic [NrMemPorts-1:0] mem_operation_last;
-  logic [NrMemPorts-1:0][BurstLenWidth-1:0] mem_beats_left;
-  logic [NrMemPorts-1:0] mem_burst_mode_req;
 
   // For each memory port we count how many elements we have already loaded/stored.
   // Multiple counters are needed all memory ports can work independent of each other.
@@ -248,6 +246,9 @@ module spatz_vlsu
   vlen_t [NrMemPorts-1:0] mem_counter_delta;
   vlen_t [NrMemPorts-1:0] mem_counter_d;
   vlen_t [NrMemPorts-1:0] mem_counter_q;
+  logic [NrMemPorts-1:0][LenBeatsWidth-1:0] mem_len_beats;
+  logic [NrMemPorts-1:0][LenBeatsWidth-1:0] mem_len_beats_reg;
+  logic  [NrMemPorts-1:0] mem_contiguous_reg;
   logic  [NrMemPorts-1:0] mem_port_finished_q;
 
   vlen_t [NrMemPorts-1:0] mem_idx_counter_delta;
@@ -558,6 +559,12 @@ module spatz_vlsu
   logic [3:0] mem_single_element_size;
   assign mem_single_element_size = 1'b1 << mem_spatz_req.vtype.vsew;
 
+  // Instruction-level burst descriptor (see the port list). Sampled into the
+  // per-port request register below, so it travels with the beat it describes.
+  logic  mem_contiguous;
+  assign mem_contiguous = !mem_is_single_element_operation &&
+                          (mem_spatz_req.rs1[5:0] == '0);
+
   // How large is an index element (in bytes)
   logic [3:0] mem_idx_single_element_size;
   assign mem_idx_single_element_size = 1'b1 << mem_spatz_req.op_mem.ew;
@@ -583,7 +590,7 @@ module spatz_vlsu
   logic [NrMemPorts-1:0] offset_queue_full;
 
   // bypass offset queue for unit stride ops
-  logic mem_req_uses_offset_queue;
+  logic mem_req_uses_offset_queue, commit_uses_offset_queue;
   assign mem_req_uses_offset_queue = mem_is_strided || mem_is_indexed;
   assign commit_uses_offset_queue = commit_insn_q.is_strided || commit_insn_q.is_indexed;
 
@@ -694,6 +701,8 @@ module spatz_vlsu
   for (genvar port = 0; port < NrMemPorts; port++) begin: gen_mem_counter_proc
     // The total amount of elements we have to work through
     vlen_t max_elements;
+    vlen_t total_beats;
+    vlen_t beat_index;
 
     always_comb begin
       // Default value
@@ -721,13 +730,12 @@ module spatz_vlsu
       mem_counter_delta[port] = !mem_operation_valid[port] ? 'd0 : mem_is_single_element_operation ? mem_single_element_size : mem_operation_last[port] ? (max_elements - mem_counter_q[port]) : MemDataWidthB;
       mem_counter_en[port]    = spatz_mem_req_ready[port] && spatz_mem_req_valid[port];
       mem_counter_max[port]   = max_elements;
-      // beats left in each port (rounded up)
-      mem_beats_left[port] = mem_operation_valid[port] ?
-          BurstLenWidth'((max_elements - mem_counter_q[port] + MemDataWidthB - 1) >>
-                         $clog2(MemDataWidthB)) : '0;
-      // TODO: only issue burst if addr is aligned to 64B (AXI DataWidth)
-      mem_burst_mode_req[port]  = !mem_is_single_element_operation && (mem_spatz_req.rs1[5:0] == '0);
 
+      total_beats = (mem_spatz_req.vl + BeatBytes - 1) >> $clog2(BeatBytes);
+      beat_index  = mem_counter_q[port] >> $clog2(MemDataWidthB);
+      mem_len_beats[port] = mem_contiguous ?
+          LenBeatsWidth'(total_beats - beat_index) :
+          LenBeatsWidth'(1);
       // Index counter
       mem_idx_counter_d[port]     = mem_counter_d[port];
       mem_idx_counter_delta[port] = !mem_operation_valid[port] ? 'd0 : mem_idx_single_element_size;
@@ -1012,8 +1020,10 @@ module spatz_vlsu
   // Create memory requests
   typedef struct packed {
     spatz_mem_req_t req;
-    logic [BurstLenWidth-1:0] beats_left;
-    logic burst_mode_req;
+    vlen_t          bytes;
+    logic           contiguous;
+    logic [LenBeatsWidth-1:0] len_beats;
+    logic  contiguous;
   } spatz_mem_req_with_sideband_t;
 
   for (genvar port = 0; port < NrMemPorts; port++) begin : gen_mem_req
@@ -1026,17 +1036,21 @@ module spatz_vlsu
       .rst_ni  (rst_ni                     ),
       .clr_i  (1'b0),
       .data_i  ('{req: spatz_mem_req[port],
-                  beats_left: mem_beats_left[port],
-                  burst_mode_req: mem_burst_mode_req[port]}),
+                  bytes: mem_bytes,
+                  len_beats: mem_len_beats[port],
+                  contiguous: mem_contiguous}),
       .valid_i (spatz_mem_req_valid[port]  ),
       .ready_o (spatz_mem_req_ready[port]  ),
       .data_o  (mem_req_with_sideband      ),
       .valid_o (spatz_mem_req_valid_o[port]),
       .ready_i (spatz_mem_req_ready_i[port])
     );
-    assign spatz_mem_req_o[port] = mem_req_with_sideband.req;
-    assign spatz_mem_beats_left_o[port] = mem_req_with_sideband.beats_left;
-    assign spatz_mem_burst_mode_req_o[port] = mem_req_with_sideband.burst_mode_req;
+    assign spatz_mem_req_o[port]        = mem_req_with_sideband.req;
+    assign spatz_mem_bytes_o[port]      = mem_req_with_sideband.bytes;
+    assign spatz_mem_contiguous_o[port] = mem_req_with_sideband.contiguous;
+    assign spatz_mem_req_o[port]       = mem_req_with_sideband.req;
+    assign mem_len_beats_reg[port]     = mem_req_with_sideband.len_beats;
+    assign mem_contiguous_reg[port]    = mem_req_with_sideband.contiguous;
 `ifdef MEMPOOL_SPATZ
     // ID is required in Mempool-Spatz
     assign spatz_mem_req[port].id    = mem_req_id[port];
@@ -1060,6 +1074,17 @@ module spatz_vlsu
 `endif
   end
 
+  always_comb begin : proc_head_len_beats
+    spatz_mem_len_beats_o = '0;
+    spatz_mem_contiguous_o = 1'b0;
+    for (int p = NrMemPorts-1; p >= 0; p--) begin
+      if (spatz_mem_req_valid_o[p]) begin
+        spatz_mem_len_beats_o = mem_len_beats_reg[p];
+        spatz_mem_contiguous_o = mem_contiguous_reg[p];
+      end
+    end
+  end
+
   ////////////////
   // Assertions //
   ////////////////
@@ -1072,16 +1097,5 @@ module spatz_vlsu
 
   if (NrMemPorts != 2**$clog2(NrMemPorts))
     $error("[spatz_vlsu] The NrMemPorts parameter needs to be a power of two");
-
-  if (MaxBurstBeats < (VLEN * 8) / (NrMemPorts * ELEN))
-    $error("[spatz_vlsu] MaxBurstBeats = %d does not cover the burst length", MaxBurstBeats);
-
-  for (genvar port = 0; port < NrMemPorts; port++) begin : gen_burst
-    `ASSERT(SpatzBurstMetadataCount_A, spatz_mem_req_valid_o[port] |->
-                                          (spatz_mem_beats_left_o[port] != '0))
-    `ASSERT(SpatzBurstMetadataStable_A,
-            (spatz_mem_req_valid_o[port] && !spatz_mem_req_ready_i[port]) |=>
-                $stable({spatz_mem_beats_left_o[port], spatz_mem_burst_mode_req_o[port]}))
-  end
 
 endmodule : spatz_vlsu
