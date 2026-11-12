@@ -562,8 +562,7 @@ module spatz_vlsu
   // Instruction-level burst descriptor (see the port list). Sampled into the
   // per-port request register below, so it travels with the beat it describes.
   logic  mem_contiguous;
-  assign mem_contiguous = !mem_is_single_element_operation &&
-                          (mem_spatz_req.rs1[5:0] == '0);
+  assign mem_contiguous = !mem_is_single_element_operation;
 
   // How large is an index element (in bytes)
   logic [3:0] mem_idx_single_element_size;
@@ -736,6 +735,7 @@ module spatz_vlsu
       else
         mem_len_bytes[port] = mem_spatz_req.vl -
             (beat_index << $clog2(BeatBytes));
+
       // Index counter
       mem_idx_counter_d[port]     = mem_counter_d[port];
       mem_idx_counter_delta[port] = !mem_operation_valid[port] ? 'd0 : mem_idx_single_element_size;

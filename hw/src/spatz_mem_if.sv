@@ -18,11 +18,11 @@ module spatz_mem_if #(
     parameter int unsigned                 BytesWidth       = 10,
     // AXI transaction capacity handed to the converter; the beat window is
     // derived from it.
-    parameter int unsigned                 MaxOutstanding   = 4,
+    parameter int unsigned                 MaxReadOutstanding   = 4,
     // Write bursts the converter may keep in flight (AW FIFO depth). Bounded
     // by the AXI endpoint's write-transaction cap.
     parameter int unsigned                 MaxWriteOutstanding = 2,
-    parameter int unsigned                 MaxBurstBeats    = 8,
+    parameter int unsigned                 MaxBurstBeats    = 64,
     // Per-port TCDM request limit, matching the VLSU's ROB depth.
     parameter int unsigned                 TcdmMaxOutstanding = 4,
     parameter bit                          TCDMAliasEnable  = 1'b0,
@@ -70,9 +70,8 @@ module spatz_mem_if #(
     logic            q_ready;
   } spatz_join_rsp_t;
 
-  localparam int unsigned BeatWindow = MaxOutstanding * MaxBurstBeats;
+  localparam int unsigned BeatWindow = MaxReadOutstanding * MaxBurstBeats;
   localparam int unsigned LenBeatsWidth = cc_pkg::cnt_width(MaxBurstBeats);
-  localparam int unsigned GroupFifoDepth = 2;
   // assume every VLSU port access same path, AXI or TCDM
   localparam logic [AddrWidth-1:0] TcdmBaseMask = ({AddrWidth{1'b1}} >> TcdmAddrWidth) << TcdmAddrWidth;
   function automatic logic is_tcdm_addr(logic [AddrWidth-1:0] addr);
@@ -112,6 +111,7 @@ module spatz_mem_if #(
   // a write burst owns the AXI channels
   // NOTE: currently required because VLSU have shared read and write channel
   logic write_busy;
+  logic realign_busy;
 
   // counter for checking tcdm_path_busy
   tcdm_count_t [NrPorts-1:0] tcdm_active_count_d, tcdm_active_count_q;
@@ -130,16 +130,12 @@ module spatz_mem_if #(
   assign fifo_valid_i = any_valid && !spatz_is_tcdm && !tcdm_path_busy;
   assign fifo_ready_i = fifo_valid_o && axi_request_accept;
 
-  cc_stream_fifo_optimal_wrap #(
-    .Depth       ( GroupFifoDepth ),
-    .data_t      ( group_fifo_data_t ),
-    .PrintInfo   ( 1'b0 )
+  cc_spill_register #(
+    .data_t      ( group_fifo_data_t )
   ) i_axi_req_fifo (
     .clk_i        ( clk_i ),
     .rst_ni       ( rst_ni ),
     .clr_i        ( 1'b0 ),
-    .flush_i      ( 1'b0 ),
-    .usage_o      ( /* unused */ ),
     .valid_i      ( fifo_valid_i ),
     .ready_o      ( fifo_ready_o ),
     .data_i       ( fifo_data_i ),
@@ -188,9 +184,9 @@ module spatz_mem_if #(
     };
   end
 
-  // Wide coalesced request/response between the lane joiner and converter.
-  wide_req_t spatz_wide_req;
-  wide_rsp_t spatz_wide_rsp;
+  // Wide coalesced request/response between the lane joiner and the realigner.
+  wide_req_t join_wide_req;
+  wide_rsp_t join_wide_rsp;
 
   tcdm_narrow_join #(
       .NrPorts        (NrPorts),
@@ -207,8 +203,8 @@ module spatz_mem_if #(
       .rst_ni,
       .narrow_req_i(spatz_join_slv_req),
       .narrow_rsp_o(spatz_join_slv_rsp),
-      .wide_req_o  (spatz_wide_req),
-      .wide_rsp_i  (spatz_wide_rsp),
+      .wide_req_o  (join_wide_req),
+      .wide_rsp_i  (join_wide_rsp),
       .write_busy_i    (write_busy),
       .rsp_mask_valid_o(read_rsp_mask_valid),
       .request_accept_o   (axi_request_accept),
@@ -216,11 +212,58 @@ module spatz_mem_if #(
       .response_accept_o  (axi_response_accept)
   );
 
+  // Aligned request/response between the realigner and the converter.
+  wide_req_t spatz_wide_req;
+  wide_rsp_t spatz_wide_rsp;
+  logic [LenBeatsWidth-1:0] spatz_wide_len_beats;
+  logic spatz_wide_rsp_ready;
+
+  // Lane offset added for a non-contiguous group
+  logic [cc_pkg::idx_width(NrPorts)-1:0] last_lane;
+  logic [BytesWidth-1:0] realign_len_bytes;
+
+  always_comb begin : proc_last_lane
+    last_lane = '0;
+    for (int p = 0; p < NrPorts; p++)
+      if (lane_mask[p]) last_lane = p;
+  end
+
+  always_comb begin : proc_realign_len
+    realign_len_bytes = head_len_bytes;
+    if (!head_contiguous)
+      realign_len_bytes = head_len_bytes + (last_lane * 8);
+  end
+
+  spatz_beat_realign #(
+      .DataWidth    (WideDataWidth),
+      .AddrWidth    (AddrWidth),
+      .MaxBurstBeats(MaxBurstBeats),
+      .BytesWidth   (BytesWidth),
+      .Depth        (BeatWindow),
+      .wide_req_t   (wide_req_t),
+      .wide_rsp_t   (wide_rsp_t)
+  ) i_spatz_beat_realign (
+      .clk_i,
+      .rst_ni,
+      .up_req_i(join_wide_req),
+      .up_req_ready_o(/* unused */),
+      .up_len_bytes_i(realign_len_bytes),
+      .up_contiguous_i(head_contiguous),
+      .up_rsp_o(join_wide_rsp),
+      .up_rsp_ready_i(read_rsp_mask_valid),
+      .dn_req_o(spatz_wide_req),
+      .dn_len_beats_o(spatz_wide_len_beats),
+      .dn_rsp_i(spatz_wide_rsp),
+      .dn_write_busy_i(write_busy),
+      .dn_rsp_ready_o(spatz_wide_rsp_ready),
+      .busy_o(realign_busy)
+  );
+
   tcdm_to_axi #(
       .DataWidth    (WideDataWidth),
       .TcdmAddrWidth(AddrWidth),
       .AxiAddrWidth (AddrWidth),
-      .MaxOutstanding(MaxOutstanding),
+      .MaxReadOutstanding(MaxReadOutstanding),
       .MaxWriteOutstanding(MaxWriteOutstanding),
       .MaxBurstBeats(MaxBurstBeats),
       .tcdm_req_t   (wide_req_t),
@@ -239,6 +282,7 @@ module spatz_mem_if #(
       .axi_req_o (axi_req_o),
       .axi_rsp_i (axi_rsp_i)
   );
+
 
   assign axi_path_busy = fifo_valid_o || write_busy || realign_busy;
   assign vlsu_port_busy_o = any_valid || tcdm_path_busy || axi_path_busy;
@@ -273,10 +317,12 @@ module spatz_mem_if #(
   ////////////////
 
   `ASSERT_INIT(NonzeroBeatWindow, (BeatWindow > 0))
-  `ASSERT_INIT(NonzeroAxiTransactions, (MaxOutstanding > 0))
+  `ASSERT_INIT(NonzeroAxiTransactions, (MaxReadOutstanding > 0))
+
   for (genvar p = 0; p < NrPorts; p++) begin : gen_assert_rsp_mutex
-    `ASSERT(SpatzWideBeatAligned_A, spatz_wide_req.q_valid |->
-                      (spatz_wide_req.q.addr[5:0] == '0))
+    // request is aligned to 512b
+    `ASSERT(SpatzWideBeatAligned_A, spatz_wide_req.q_valid && head_contiguous |->
+                      (spatz_wide_req.q.addr[$clog2(DataWidth)-1:0] == '0))
     // all ports have same target
     `ASSERT(SpatzPortMatchesGroupTarget_A,
             spatz_req_valid_i[p] |-> (is_tcdm_addr(spatz_req_chan_i[p].addr) == spatz_is_tcdm))

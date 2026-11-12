@@ -52,4 +52,5 @@ sources:
     # Level 5
     - hw/src/spatz.sv
     # Level 6: cluster-side memory interface (TCDM/AXI steering + FENCE busy)
+    - hw/src/spatz_beat_realign.sv
     - hw/src/spatz_mem_if.sv
