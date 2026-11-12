@@ -97,28 +97,26 @@ module spatz_mem_if #(
   logic tcdm_path_busy;
   assign any_valid = |spatz_req_valid_i;
 
+  //////////////////////
+  // AXI request FIFO //
+  //////////////////////
+
   localparam int unsigned RequestChannelWidthBits = $bits(spatz_req_chan_t);
   localparam int unsigned GroupFifoDataWidthBits =
       NrPorts * (1 + RequestChannelWidthBits) + BytesWidth + 1;
   typedef logic [GroupFifoDataWidthBits-1:0] group_fifo_data_t;
-
-  typedef logic [cc_pkg::cnt_width(GroupFifoDepth)-1:0] cnt_t;
-  cnt_t fifo_usage_o;
-  typedef logic [cc_pkg::cnt_width(2 * BeatWindow)-1:0] axi_count_t;
-  axi_count_t axi_active_count_d, axi_active_count_q;
-  axi_count_t axi_fifo_count, axi_outstanding_count;
   typedef logic [cc_pkg::cnt_width(TcdmMaxOutstanding)-1:0] tcdm_count_t;
-  tcdm_count_t [NrPorts-1:0] tcdm_active_count_d, tcdm_active_count_q;
 
   logic axi_request_accept, axi_response_accept;
-  logic axi_write_beat_accept, axi_credit_take;
-  assign axi_credit_take = axi_request_accept && !axi_write_beat_accept;
   logic read_rsp_mask_valid;
-  // Set while a write burst owns the AXI write channels (until its B).
+  // a write burst owns the AXI channels
+  // NOTE: currently required because VLSU have shared read and write channel
   logic write_busy;
 
-  // Per-lane direct TCDM handshakes update the corresponding response count.
+  // counter for checking tcdm_path_busy
+  tcdm_count_t [NrPorts-1:0] tcdm_active_count_d, tcdm_active_count_q;
   logic [NrPorts-1:0] tcdm_request_accept;
+  assign tcdm_path_busy = |tcdm_active_count_q;
 
   // FIFO stream handshake and complete group payload.
   logic fifo_valid_i, fifo_ready_o;
@@ -126,55 +124,22 @@ module spatz_mem_if #(
   group_fifo_data_t fifo_data_o;
   logic [GroupFifoDataWidthBits-1:0] fifo_data_i;
 
-  logic [NrPorts*RequestChannelWidthBits-1:0] lane_chan_bits;
-  spatz_req_chan_t [NrPorts-1:0] lane_chan;
-  logic [NrPorts-1:0] lane_mask;
-  // Instruction descriptor of the head group.
-  logic head_contiguous;
-  assign axi_fifo_count = axi_count_t'(fifo_usage_o) +
-                          axi_count_t'(fifo_valid_o && (fifo_usage_o == '0));
-  assign axi_outstanding_count = axi_fifo_count + axi_count_t'(axi_active_count_q);
-  assign axi_path_busy = fifo_valid_o || (fifo_usage_o != '0) ||
-                         (axi_active_count_q != '0) || write_busy;
-  assign tcdm_path_busy = |tcdm_active_count_q;
-  assign fifo_valid_i = any_valid && !spatz_is_tcdm && !tcdm_path_busy &&
-                        (axi_outstanding_count < axi_count_t'(BeatWindow));
-  assign fifo_data_i = {spatz_req_contiguous_i, spatz_req_bytes_i,
   assign fifo_data_i = {spatz_req_len_bytes_i,
                         spatz_req_contiguous_i,
                         spatz_req_valid_i, spatz_req_chan_i};
-
-  // Decode the immutable AXI FIFO head.
-  assign lane_chan = fifo_data_o[NrPorts*RequestChannelWidthBits-1:0];
-  assign lane_mask = fifo_data_o[NrPorts*RequestChannelWidthBits +: NrPorts];
-
-  // All lanes of a beat belong to the same instruction, so pick the descriptor
-  // of the lowest active lane.
-  always_comb begin : proc_head_descriptor
-    head_bytes      = '0;
-    head_contiguous = 1'b0;
-    for (int p = NrPorts-1; p >= 0; p--) begin
-      if (lane_mask[p]) begin
-        head_bytes      = lane_bytes[p];
-        head_contiguous = lane_contiguous[p];
-      end
-    end
-  end
-
-  assign axi_group_ready = fifo_ready_o && !tcdm_path_busy &&
-      (axi_outstanding_count < axi_count_t'(BeatWindow));
+  assign fifo_valid_i = any_valid && !spatz_is_tcdm && !tcdm_path_busy;
   assign fifo_ready_i = fifo_valid_o && axi_request_accept;
 
   cc_stream_fifo_optimal_wrap #(
     .Depth       ( GroupFifoDepth ),
     .data_t      ( group_fifo_data_t ),
     .PrintInfo   ( 1'b0 )
-  ) i_fifo_optimal_wrap (
+  ) i_axi_req_fifo (
     .clk_i        ( clk_i ),
     .rst_ni       ( rst_ni ),
     .clr_i        ( 1'b0 ),
     .flush_i      ( 1'b0 ),
-    .usage_o      ( fifo_usage_o ),
+    .usage_o      ( /* unused */ ),
     .valid_i      ( fifo_valid_i ),
     .ready_o      ( fifo_ready_o ),
     .data_i       ( fifo_data_i ),
@@ -183,16 +148,8 @@ module spatz_mem_if #(
     .data_o       ( fifo_data_o )
   );
 
-  // AXI requests remain active after their FIFO entries are released.
   always_comb begin : proc_outstanding_state
-    axi_active_count_d = axi_active_count_q;
     tcdm_active_count_d = tcdm_active_count_q;
-
-    case ({axi_credit_take, axi_response_accept})
-      2'b10: axi_active_count_d = axi_active_count_q + 1'b1;
-      2'b01: axi_active_count_d = axi_active_count_q - 1'b1;
-      default: ;
-    endcase
 
     for (int p = 0; p < NrPorts; p++) begin
       case ({tcdm_request_accept[p], tcdm_rsp_i[p].p_valid})
@@ -204,19 +161,19 @@ module spatz_mem_if #(
   end
 
   always_ff @(posedge clk_i or negedge rst_ni) begin
-    if (!rst_ni) begin
-      axi_active_count_q <= '0;
-      tcdm_active_count_q <= '{default: '0};
-    end else begin
-      axi_active_count_q <= axi_active_count_d;
-      tcdm_active_count_q <= tcdm_active_count_d;
-    end
+    if (!rst_ni) tcdm_active_count_q <= '{default: '0};
+    else tcdm_active_count_q <= tcdm_active_count_d;
   end
 
-  for (genvar p = 0; p < NrPorts; p++) begin : gen_queue_ready
-    assign spatz_req_ready_o[p] = spatz_is_tcdm ?
-        (tcdm_rsp_i[p].q_ready && !axi_path_busy) : axi_group_ready;
-  end
+  //////////////////////////////////////////////
+  // Join VLSU ports, align and convert to AXI
+  //////////////////////////////////////////////
+  spatz_req_chan_t [NrPorts-1:0] lane_chan;
+  logic [NrPorts-1:0] lane_mask;
+  logic [BytesWidth-1:0] head_len_bytes;
+  logic head_contiguous;
+  assign lane_chan = fifo_data_o[NrPorts*RequestChannelWidthBits-1:0];
+  assign lane_mask = fifo_data_o[NrPorts*RequestChannelWidthBits +: NrPorts];
   assign head_contiguous = fifo_data_o[
       NrPorts*RequestChannelWidthBits + NrPorts];
   assign head_len_bytes = fifo_data_o[
@@ -283,7 +240,15 @@ module spatz_mem_if #(
       .axi_rsp_i (axi_rsp_i)
   );
 
+  assign axi_path_busy = fifo_valid_o || write_busy || realign_busy;
   assign vlsu_port_busy_o = any_valid || tcdm_path_busy || axi_path_busy;
+
+  assign axi_group_ready = fifo_ready_o && !tcdm_path_busy;
+  // Route to TCDM or AXI
+  for (genvar p = 0; p < NrPorts; p++) begin : gen_queue_ready
+    assign spatz_req_ready_o[p] = spatz_is_tcdm ?
+        (tcdm_rsp_i[p].q_ready && !axi_path_busy) : axi_group_ready;
+  end
   for (genvar p = 0; p < NrPorts; p++) begin : gen_req_steer
     assign tcdm_req_o[p].q_valid =
         spatz_req_valid_i[p] && spatz_is_tcdm && !axi_path_busy;
@@ -297,12 +262,18 @@ module spatz_mem_if #(
   end
 
   for (genvar p = 0; p < NrPorts; p++) begin : gen_rsp_steer
-    assign spatz_rsp_chan_o[p].data = (axi_active_count_q != '0) ? spatz_join_slv_rsp[p].p.data :
-                                                                   tcdm_rsp_i[p].p.data;
-    assign spatz_rsp_valid_o[p]     = (axi_active_count_q != '0) ? spatz_join_slv_rsp[p].p_valid :
-                                                                   tcdm_rsp_i[p].p_valid;
+    assign spatz_rsp_chan_o[p].data = spatz_join_slv_rsp[p].p_valid ?
+        spatz_join_slv_rsp[p].p.data : tcdm_rsp_i[p].p.data;
+    assign spatz_rsp_valid_o[p] = spatz_join_slv_rsp[p].p_valid ?
+        1'b1 : tcdm_rsp_i[p].p_valid;
   end
 
+  ////////////////
+  // Assertions //
+  ////////////////
+
+  `ASSERT_INIT(NonzeroBeatWindow, (BeatWindow > 0))
+  `ASSERT_INIT(NonzeroAxiTransactions, (MaxOutstanding > 0))
   for (genvar p = 0; p < NrPorts; p++) begin : gen_assert_rsp_mutex
     `ASSERT(SpatzWideBeatAligned_A, spatz_wide_req.q_valid |->
                       (spatz_wide_req.q.addr[5:0] == '0))
@@ -311,10 +282,8 @@ module spatz_mem_if #(
             spatz_req_valid_i[p] |-> (is_tcdm_addr(spatz_req_chan_i[p].addr) == spatz_is_tcdm))
     // only 1 path can be active at a time, AXI or TCDM
     `ASSERT(SpatzRspMutex, !(tcdm_rsp_i[p].p_valid && spatz_join_slv_rsp[p].p_valid))
-    `ASSERT(SpatzTcdmResponseWhileAxiActive_A,
-            (axi_active_count_q != '0) |-> !tcdm_rsp_i[p].p_valid)
-    // A burst-y group must carry a non-zero byte count.
+    // A group must carry a non-zero remaining-byte count.
     `ASSERT(SpatzFifoBurstBytes_A,
-            (fifo_valid_o && head_contiguous) |-> (head_bytes != '0))
+            fifo_valid_o |-> (head_len_bytes != '0))
   end
 endmodule
