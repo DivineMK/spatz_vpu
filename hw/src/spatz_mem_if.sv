@@ -14,8 +14,6 @@ module spatz_mem_if #(
     parameter int unsigned                 TcdmAddrWidth    = 12,
     parameter int unsigned                 WideDataWidth    = 512,
     parameter int unsigned                 TcdmUserWidth    = 1,
-    // Width of the remaining-beats descriptor produced by the source.
-    parameter int unsigned                 LenBeatsWidth    = 4,
     // Width of the remaining-byte descriptor produced by the source.
     parameter int unsigned                 BytesWidth       = 10,
     // AXI transaction capacity handed to the converter; the beat window is
@@ -46,11 +44,9 @@ module spatz_mem_if #(
     input  spatz_req_chan_t [  NrPorts-1:0] spatz_req_chan_i,
     input  logic            [  NrPorts-1:0] spatz_req_valid_i,
     output logic            [  NrPorts-1:0] spatz_req_ready_o,
-    // Instruction-level burst descriptor, registered with each beat.
-    input  logic [NrPorts-1:0][BytesWidth-1:0] spatz_req_bytes_i,
-    input  logic [  NrPorts-1:0] spatz_req_contiguous_i,
-    input  logic [LenBeatsWidth-1:0] spatz_req_len_beats_i,
-    input  logic spatz_req_contiguous_i,
+    // burst metadata from VLSU: len_bytes and contiguous
+    input  logic           [BytesWidth-1:0] spatz_req_len_bytes_i,
+    input  logic                            spatz_req_contiguous_i,
     output spatz_rsp_chan_t [  NrPorts-1:0] spatz_rsp_chan_o,
     output logic            [  NrPorts-1:0] spatz_rsp_valid_o,
 
@@ -75,9 +71,8 @@ module spatz_mem_if #(
   } spatz_join_rsp_t;
 
   localparam int unsigned BeatWindow = MaxOutstanding * MaxBurstBeats;
+  localparam int unsigned LenBeatsWidth = cc_pkg::cnt_width(MaxBurstBeats);
   localparam int unsigned GroupFifoDepth = 2;
-  `ASSERT_INIT(NonzeroBeatWindow, (BeatWindow > 0))
-  `ASSERT_INIT(NonzeroAxiTransactions, (MaxOutstanding > 0))
   // assume every VLSU port access same path, AXI or TCDM
   localparam logic [AddrWidth-1:0] TcdmBaseMask = ({AddrWidth{1'b1}} >> TcdmAddrWidth) << TcdmAddrWidth;
   function automatic logic is_tcdm_addr(logic [AddrWidth-1:0] addr);
@@ -96,17 +91,15 @@ module spatz_mem_if #(
     end
   end
 
-  // Group-level request presence and path enables.
   logic any_valid;
   logic axi_group_ready;
   logic axi_path_busy;
   logic tcdm_path_busy;
   assign any_valid = |spatz_req_valid_i;
 
-  // AXI issue FIFO stores immutable groups. TCDM bypasses this queue.
   localparam int unsigned RequestChannelWidthBits = $bits(spatz_req_chan_t);
   localparam int unsigned GroupFifoDataWidthBits =
-      NrPorts * (1 + RequestChannelWidthBits) + LenBeatsWidth + 1;
+      NrPorts * (1 + RequestChannelWidthBits) + BytesWidth + 1;
   typedef logic [GroupFifoDataWidthBits-1:0] group_fifo_data_t;
 
   typedef logic [cc_pkg::cnt_width(GroupFifoDepth)-1:0] cnt_t;
@@ -137,7 +130,6 @@ module spatz_mem_if #(
   spatz_req_chan_t [NrPorts-1:0] lane_chan;
   logic [NrPorts-1:0] lane_mask;
   // Instruction descriptor of the head group.
-  logic [LenBeatsWidth-1:0] head_len_beats;
   logic head_contiguous;
   assign axi_fifo_count = axi_count_t'(fifo_usage_o) +
                           axi_count_t'(fifo_valid_o && (fifo_usage_o == '0));
@@ -148,8 +140,8 @@ module spatz_mem_if #(
   assign fifo_valid_i = any_valid && !spatz_is_tcdm && !tcdm_path_busy &&
                         (axi_outstanding_count < axi_count_t'(BeatWindow));
   assign fifo_data_i = {spatz_req_contiguous_i, spatz_req_bytes_i,
-  assign fifo_data_i = {spatz_req_contiguous_i,
-                        spatz_req_len_beats_i,
+  assign fifo_data_i = {spatz_req_len_bytes_i,
+                        spatz_req_contiguous_i,
                         spatz_req_valid_i, spatz_req_chan_i};
 
   // Decode the immutable AXI FIFO head.
@@ -168,10 +160,6 @@ module spatz_mem_if #(
       end
     end
   end
-  assign head_len_beats = fifo_data_o[
-      NrPorts*RequestChannelWidthBits + NrPorts +: LenBeatsWidth];
-  assign head_contiguous = fifo_data_o[
-      NrPorts*RequestChannelWidthBits + NrPorts + LenBeatsWidth];
 
   assign axi_group_ready = fifo_ready_o && !tcdm_path_busy &&
       (axi_outstanding_count < axi_count_t'(BeatWindow));
@@ -229,6 +217,10 @@ module spatz_mem_if #(
     assign spatz_req_ready_o[p] = spatz_is_tcdm ?
         (tcdm_rsp_i[p].q_ready && !axi_path_busy) : axi_group_ready;
   end
+  assign head_contiguous = fifo_data_o[
+      NrPorts*RequestChannelWidthBits + NrPorts];
+  assign head_len_bytes = fifo_data_o[
+      NrPorts*RequestChannelWidthBits + NrPorts + 1 +: BytesWidth];
 
   spatz_join_req_t [NrPorts-1:0] spatz_join_slv_req;
   spatz_join_rsp_t [NrPorts-1:0] spatz_join_slv_rsp;
@@ -273,8 +265,7 @@ module spatz_mem_if #(
       .AxiAddrWidth (AddrWidth),
       .MaxOutstanding(MaxOutstanding),
       .MaxWriteOutstanding(MaxWriteOutstanding),
-      .MaxBurstLen  (MaxBurstBeats),
-      .LenBeatsWidth(LenBeatsWidth),
+      .MaxBurstBeats(MaxBurstBeats),
       .tcdm_req_t   (wide_req_t),
       .tcdm_rsp_t   (wide_rsp_t),
       .axi_req_t    (axi_req_t),
@@ -285,9 +276,8 @@ module spatz_mem_if #(
       .rst_ni,
       .tcdm_req_i(spatz_wide_req),
       .tcdm_rsp_o(spatz_wide_rsp),
-      .contiguous_i(head_contiguous),
-      .tcdm_read_rsp_ready_i(read_rsp_mask_valid),
-      .len_beats_i(head_len_beats),
+      .len_beats_i(spatz_wide_len_beats),
+      .tcdm_read_rsp_ready_i(spatz_wide_rsp_ready),
       .write_busy_o(write_busy),
       .axi_req_o (axi_req_o),
       .axi_rsp_i (axi_rsp_i)

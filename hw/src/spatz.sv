@@ -47,8 +47,7 @@ module spatz import spatz_pkg::*; import rvv_pkg::*; import fpnew_pkg::*; import
     parameter int                  unsigned NumOutstandingLoads = 8,
     // Fence counter capacity = max concurrent outstanding memory ops
     localparam int                 unsigned VlsuFenceCnt        = NrMemPorts * NumOutstandingLoads,
-    localparam int                 unsigned LenBeatsWidth       =
-        cc_pkg::cnt_width((VLEN * 8) / (NrMemPorts * ELEN)),
+    localparam int                 unsigned BytesWidth          = $bits(vlen_t),
     localparam type                         dca_req_t           = `DCA_REQ_STRUCT(N_FPU*ELEN),
     localparam type                         dca_rsp_t           = `DCA_RSP_STRUCT(N_FPU*ELEN)
   ) (
@@ -84,7 +83,7 @@ module spatz import spatz_pkg::*; import rvv_pkg::*; import fpnew_pkg::*; import
     output spatz_mem_req_t   [NrMemPorts-1:0] spatz_mem_req_o,
     output logic             [NrMemPorts-1:0] spatz_mem_req_valid_o,
     input  logic             [NrMemPorts-1:0] spatz_mem_req_ready_i,
-    output logic          [LenBeatsWidth-1:0] spatz_mem_len_beats_o,
+    output logic             [BytesWidth-1:0] spatz_mem_len_bytes_o,
     output logic                              spatz_mem_contiguous_o,
     input  spatz_mem_rsp_t   [NrMemPorts-1:0] spatz_mem_rsp_i,
     input  logic             [NrMemPorts-1:0] spatz_mem_rsp_valid_i,
@@ -694,7 +693,7 @@ module spatz import spatz_pkg::*; import rvv_pkg::*; import fpnew_pkg::*; import
 
 `ifdef DOUBLE_BW
   // Burst metadata is not implemented for the double-bandwidth VLSU.
-  assign spatz_mem_len_beats_o = '0;
+  assign spatz_mem_len_bytes_o = '0;
   assign spatz_mem_contiguous_o = 1'b0;
 
   spatz_doublebw_vlsu #(
@@ -764,7 +763,7 @@ module spatz import spatz_pkg::*; import rvv_pkg::*; import fpnew_pkg::*; import
     .spatz_mem_req_o         (spatz_mem_req_o                                      ),
     .spatz_mem_req_valid_o   (spatz_mem_req_valid_o                                ),
     .spatz_mem_req_ready_i   (spatz_mem_req_ready_i                                ),
-    .spatz_mem_len_beats_o   (spatz_mem_len_beats_o                                ),
+    .spatz_mem_len_bytes_o   (spatz_mem_len_bytes_o                                ),
     .spatz_mem_contiguous_o  (spatz_mem_contiguous_o                               ),
     .spatz_mem_rsp_i         (spatz_mem_rsp_i                                      ),
     .spatz_mem_rsp_valid_i   (spatz_mem_rsp_valid_i                                ),
