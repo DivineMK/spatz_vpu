@@ -17,6 +17,21 @@ if (CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 endif()
 
 add_compile_options(-O3 -g -ffunction-sections)
+
+# These sources contain hand-written RVV inline assembly: opt into the
+# encode-everything march (the toolchain default deliberately omits 'v';
+# the last -march on the command line wins). The rv64uv sources include
+# EEW=64 asm that isn't all `#if ELEN==64`-guarded, so unlike the benchmark
+# kernels they need the full-encoding march even on ELEN=32 builds -- which
+# DO run in CI. This matches the pre-bump toolchain, where riscvTests
+# inherited the full default march on every config; the tests' own
+# `#if ELEN==64` guards handle per-config behavior. Compiler-side
+# vectorization stays disabled through the toolchain-wide kill switches.
+if(DEFINED SPATZ_MARCH_ENCODE_ALL)
+    add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX,ASM>:-march=${SPATZ_MARCH_ENCODE_ALL}>")
+elseif(DEFINED SPATZ_MARCH_VECTOR)
+    add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:-march=${SPATZ_MARCH_VECTOR}>")
+endif()
 add_compile_options(-DELEN=${ELEN})
 
 include_directories(include)
@@ -33,8 +48,13 @@ add_snitch_test(vadd  isa/rv64uv/vadd.c)
 add_snitch_test(vsub  isa/rv64uv/vsub.c)
 add_snitch_test(vrsub isa/rv64uv/vrsub.c)
 
-add_snitch_test(vloxei isa/rv64uv/vloxei.c)
+add_snitch_test(vls       isa/rv64uv/vls.c)
+add_snitch_test(vloxei    isa/rv64uv/vloxei.c)
+add_snitch_test(vls_chain isa/rv64uv/vls_chain.c)
 add_snitch_test(vsuxei isa/rv64uv/vsuxei.c)
+
+add_snitch_test(vlseg    isa/rv64uv/vlseg.c)
+add_snitch_test(vsseg    isa/rv64uv/vsseg.c)
 
 add_snitch_test(vwadd  isa/rv64uv/vwadd.c)
 add_snitch_test(vwaddu isa/rv64uv/vwaddu.c)
@@ -88,6 +108,8 @@ add_snitch_test(vslide1up   isa/rv64uv/vslide1up.c)
 add_snitch_test(vslideup    isa/rv64uv/vslideup.c)
 add_snitch_test(vslide1down isa/rv64uv/vslide1down.c)
 add_snitch_test(vslidedown  isa/rv64uv/vslidedown.c)
+add_snitch_test(vfslide1down  isa/rv64uv/vfslide1down.c)
+add_snitch_test(vfslide1up  isa/rv64uv/vfslide1up.c)
 
 add_snitch_test(vdiv  isa/rv64uv/vdiv.c)
 add_snitch_test(vdivu isa/rv64uv/vdivu.c)
@@ -100,6 +122,13 @@ add_snitch_test(vfrsub isa/rv64uv/vfrsub.c)
 
 add_snitch_test(vfmin isa/rv64uv/vfmin.c)
 add_snitch_test(vfmax isa/rv64uv/vfmax.c)
+
+add_snitch_test(vmfeq isa/rv64uv/vmfeq.c)
+add_snitch_test(vmfne isa/rv64uv/vmfne.c)
+add_snitch_test(vmflt isa/rv64uv/vmflt.c)
+add_snitch_test(vmfle isa/rv64uv/vmfle.c)
+add_snitch_test(vmfgt isa/rv64uv/vmfgt.c)
+add_snitch_test(vmfge isa/rv64uv/vmfge.c)
 
 add_snitch_test(vfmul   isa/rv64uv/vfmul.c)
 add_snitch_test(vfmacc  isa/rv64uv/vfmacc.c)
@@ -131,3 +160,29 @@ add_snitch_test(vfcvt  isa/rv64uv/vfcvt.c)
 add_snitch_test(vfncvt isa/rv64uv/vfncvt.c)
 
 add_snitch_test(vfmv isa/rv64uv/vfmv.c)
+add_snitch_test(fl_narrow isa/rv64uv/fl_narrow.c)
+
+add_snitch_test(invalid isa/rv64uv/invalid.c)
+set_property(TEST ${SNITCH_TEST_PREFIX}rtl-invalid PROPERTY WILL_FAIL TRUE)
+
+add_snitch_test(vmand isa/rv64uv/vmand.c)
+add_snitch_test(vmor isa/rv64uv/vmor.c)
+add_snitch_test(vmandnot isa/rv64uv/vmandnot.c)
+add_snitch_test(vmnand isa/rv64uv/vmnand.c)
+add_snitch_test(vmnor isa/rv64uv/vmnor.c)
+add_snitch_test(vmornot isa/rv64uv/vmornot.c)
+add_snitch_test(vmxnor isa/rv64uv/vmxnor.c)
+add_snitch_test(vmxor isa/rv64uv/vmxor.c)
+
+add_snitch_test(vle8 isa/rv64uv/vle8.c)
+add_snitch_test(vle16 isa/rv64uv/vle16.c)
+add_snitch_test(vle32 isa/rv64uv/vle32.c)
+add_snitch_test(vle64 isa/rv64uv/vle64.c)
+add_snitch_test(vse8 isa/rv64uv/vse8.c)
+add_snitch_test(vse16 isa/rv64uv/vse16.c)
+add_snitch_test(vse32 isa/rv64uv/vse32.c)
+add_snitch_test(vse64 isa/rv64uv/vse64.c)
+add_snitch_test(vss isa/rv64uv/vss.c)
+
+add_snitch_test(vill isa/rv64uv/vill.c)
+set_property(TEST ${SNITCH_TEST_PREFIX}rtl-invalid PROPERTY WILL_FAIL TRUE)

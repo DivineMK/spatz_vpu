@@ -42,6 +42,44 @@ module spatz_decoder
   // Decoder //
   /////////////
 
+  // EMUL / NFIELDS / vd legality, from raw instruction bits and vtype only (runs parallel to the decode)
+  logic emul_illegal_cand;
+  always_comb begin : emul_pre_check
+    automatic logic signed [4:0] sew_l  = $signed(5'(decoder_req_i.vtype.vsew));
+    automatic logic signed [4:0] eew_l  = $signed({3'b000, decoder_req_i.instr[13:12]});
+    automatic logic signed [4:0] lmul_l;
+    automatic logic signed [4:0] e_eew, data_emul_l;
+    automatic logic        [1:0] emul_pos;
+    automatic logic        [3:0] nfields = {1'b0, decoder_req_i.instr[31:29]} + 4'd1;
+    automatic logic        [6:0] regs_tot;
+    automatic logic        [4:0] vd_idx  = decoder_req_i.instr[11:7];
+    automatic logic              indexed = decoder_req_i.instr[26];
+
+    unique case (decoder_req_i.vtype.vlmul)
+      LMUL_F8: lmul_l = -5'sd3;
+      LMUL_F4: lmul_l = -5'sd2;
+      LMUL_F2: lmul_l = -5'sd1;
+      LMUL_2:  lmul_l =  5'sd1;
+      LMUL_4:  lmul_l =  5'sd2;
+      LMUL_8:  lmul_l =  5'sd3;
+      default: lmul_l =  5'sd0;
+    endcase
+
+    e_eew       = lmul_l + eew_l - sew_l;       // index EMUL for indexed ops, data EMUL otherwise
+    data_emul_l = indexed ? lmul_l : e_eew;
+
+    emul_illegal_cand = 1'b0;
+    if (indexed && (e_eew < -5'sd3 || e_eew > 5'sd3))       emul_illegal_cand = 1'b1;
+    if (data_emul_l < -5'sd3 || data_emul_l > 5'sd3)         emul_illegal_cand = 1'b1;
+    if ((data_emul_l == 5'sd1 &&  decoder_req_i.instr[31])   ||
+        (data_emul_l == 5'sd2 && |decoder_req_i.instr[31:30]) ||
+        (data_emul_l == 5'sd3))                              emul_illegal_cand = 1'b1;
+
+    emul_pos = (data_emul_l > 5'sd0) ? data_emul_l[1:0] : 2'd0;
+    regs_tot = 7'(nfields) << emul_pos;
+    if ((7'(vd_idx) + regs_tot) > 7'd32) emul_illegal_cand = 1'b1;
+  end
+
   always_comb begin : decoder
     illegal_instr = 1'b0;
     spatz_req     = '0;
@@ -58,6 +96,10 @@ module spatz_decoder
         spatz_riscv_instr::VLE16_V,
         spatz_riscv_instr::VLE32_V,
         spatz_riscv_instr::VLE64_V,
+        spatz_riscv_instr::VLX8_V,
+        spatz_riscv_instr::VLX16_V,
+        spatz_riscv_instr::VLX32_V,
+        spatz_riscv_instr::VLX64_V,
         spatz_riscv_instr::VLSE8_V,
         spatz_riscv_instr::VLSE16_V,
         spatz_riscv_instr::VLSE32_V,
@@ -117,11 +159,44 @@ module spatz_decoder
             spatz_riscv_instr::VLE16_V,
             spatz_riscv_instr::VLE32_V,
             spatz_riscv_instr::VLE64_V: begin
-              spatz_req.op             = VLE;
-              spatz_req.op_mem.is_load = 1'b1;
-              spatz_req.vd             = ls_vd;
-              spatz_req.use_vd         = 1'b1;
-              spatz_req.rs1            = decoder_req_i.rs1;
+              if (ls_nf == 3'b000) begin
+                spatz_req.op             = VLE;
+                spatz_req.op_mem.is_load = 1'b1;
+                spatz_req.op_vtl.old_vd      = ls_vd;
+                spatz_req.use_vd         = 1'b1;
+                spatz_req.rs1            = decoder_req_i.rs1;
+                spatz_req.op_vtl.is_load_idx = 1'b0;
+              end else begin
+                spatz_req.op             = VLSEG;
+                spatz_req.op_mem.is_load = 1'b1;
+                spatz_req.op_vtl.old_vd      = ls_vd;
+                spatz_req.use_vd         = 1'b1;
+                spatz_req.rs1            = decoder_req_i.rs1;
+                spatz_req.op_vtl.is_load_idx = 1'b0;
+                spatz_req.nf             = ls_nf;
+              end
+            end
+
+            spatz_riscv_instr::VLX8_V,
+            spatz_riscv_instr::VLX16_V,
+            spatz_riscv_instr::VLX32_V,
+            spatz_riscv_instr::VLX64_V: begin
+              spatz_req.op                 = VLX;
+              spatz_req.op_mem.is_load     = 1'b1;
+              // spatz_req.vd                 = ls_vd;
+              spatz_req.use_vd             = 1'b1;
+              spatz_req.rs1                = decoder_req_i.rs1;
+              spatz_req.op_vtl.is_load_idx = 1'b1;
+              spatz_req.op_vtl.old_vd      = ls_vd;
+              illegal_instr        = 1'b0;
+              // Retrieve VSEW
+              unique case ({ls_mew, ls_width})
+                4'b1000: spatz_req.vtype.vsew = EW_8;
+                4'b1101: spatz_req.vtype.vsew = EW_16;
+                4'b1110: spatz_req.vtype.vsew = EW_32;
+                4'b1111: spatz_req.vtype.vsew = EW_64;
+                default: illegal_instr        = 1'b1;
+              endcase
             end
 
             spatz_riscv_instr::VLSE8_V,
@@ -131,9 +206,12 @@ module spatz_decoder
               spatz_req.op             = VLSE;
               spatz_req.op_mem.is_load = 1'b1;
               spatz_req.vd             = ls_vd;
+              // Controller's LSU dispatch overwrites vd from old_vd; mirror.
+              spatz_req.op_vtl.old_vd  = ls_vd;
               spatz_req.use_vd         = 1'b1;
               spatz_req.rs1            = decoder_req_i.rs1;
               spatz_req.rs2            = decoder_req_i.rs2;
+              spatz_req.nf             = ls_nf;
             end
 
             spatz_riscv_instr::VLUXEI8_V,
@@ -147,10 +225,15 @@ module spatz_decoder
               spatz_req.op             = VLXE;
               spatz_req.op_mem.is_load = 1'b1;
               spatz_req.vd             = ls_vd;
+              // Controller's LSU dispatch (spatz_controller.sv:601) does
+              // `spatz_req.vd = spatz_req.op_vtl.old_vd`, so old_vd must
+              // carry the real vd or vd gets clobbered to 0.
+              spatz_req.op_vtl.old_vd  = ls_vd;
               spatz_req.use_vd         = 1'b1;
               spatz_req.rs1            = decoder_req_i.rs1;
               spatz_req.vs2            = ls_s2;
               spatz_req.use_vs2        = 1'b1;
+              spatz_req.nf             = ls_nf;
 
               // This is an indexed operation
               spatz_req.op_mem.ew  = spatz_req.vtype.vsew;
@@ -161,12 +244,24 @@ module spatz_decoder
             spatz_riscv_instr::VSE16_V,
             spatz_riscv_instr::VSE32_V,
             spatz_riscv_instr::VSE64_V: begin
-              spatz_req.op             = VSE;
-              spatz_req.op_mem.is_load = 1'b0;
-              spatz_req.vd             = ls_vd;
-              spatz_req.use_vd         = 1'b1;
-              spatz_req.vd_is_src      = 1'b1;
-              spatz_req.rs1            = decoder_req_i.rs1;
+              if (ls_nf == 3'b000) begin
+                spatz_req.op             = VSE;
+                spatz_req.op_mem.is_load = 1'b0;
+                spatz_req.op_vtl.old_vd  = ls_vd;
+                spatz_req.use_vd         = 1'b1;
+                spatz_req.vd_is_src      = 1'b1;
+                spatz_req.rs1            = decoder_req_i.rs1;
+                spatz_req.op_vtl.is_load_idx = 1'b0;
+              end else begin
+                spatz_req.op             = VSSEG;
+                spatz_req.op_mem.is_load = 1'b0;
+                spatz_req.op_vtl.old_vd  = ls_vd;
+                spatz_req.use_vd         = 1'b1;
+                spatz_req.vd_is_src      = 1'b1;
+                spatz_req.rs1            = decoder_req_i.rs1;
+                spatz_req.op_vtl.is_load_idx = 1'b0;
+                spatz_req.nf             = ls_nf;
+              end
             end
 
             spatz_riscv_instr::VSSE8_V,
@@ -176,10 +271,13 @@ module spatz_decoder
               spatz_req.op             = VSSE;
               spatz_req.op_mem.is_load = 1'b0;
               spatz_req.vd             = ls_vd;
+              // Controller's LSU dispatch overwrites vd from old_vd; mirror.
+              spatz_req.op_vtl.old_vd  = ls_vd;
               spatz_req.use_vd         = 1'b1;
               spatz_req.vd_is_src      = 1'b1;
               spatz_req.rs1            = decoder_req_i.rs1;
               spatz_req.rs2            = decoder_req_i.rs2;
+              spatz_req.nf             = ls_nf;
             end
 
             spatz_riscv_instr::VSUXEI8_V,
@@ -193,11 +291,17 @@ module spatz_decoder
               spatz_req.op             = VSXE;
               spatz_req.op_mem.is_load = 1'b0;
               spatz_req.vd             = ls_vd;
-              spatz_req.use_vd         = 1'b1;
-              spatz_req.vd_is_src      = 1'b1;
-              spatz_req.rs1            = decoder_req_i.rs1;
-              spatz_req.vs2            = ls_s2;
-              spatz_req.use_vs2        = 1'b1;
+              // Controller's LSU dispatch (spatz_controller.sv:601) does
+              // `spatz_req.vd = spatz_req.op_vtl.old_vd`, so old_vd must
+              // carry the real vd or vd gets clobbered to 0.
+              spatz_req.op_mem.is_ordered = (ls_mop == 2'b11);
+              spatz_req.op_vtl.old_vd     = ls_vd;
+              spatz_req.use_vd            = 1'b1;
+              spatz_req.vd_is_src         = 1'b1;
+              spatz_req.rs1               = decoder_req_i.rs1;
+              spatz_req.vs2               = ls_s2;
+              spatz_req.use_vs2           = 1'b1;
+              spatz_req.nf                = ls_nf;
 
               // This is an indexed operation
               spatz_req.op_mem.ew  = spatz_req.vtype.vsew;
@@ -225,6 +329,16 @@ module spatz_decoder
         spatz_riscv_instr::VWSUB_VX,
         spatz_riscv_instr::VWSUBU_VV,
         spatz_riscv_instr::VWSUBU_VX,
+        spatz_riscv_instr::VSADD_VV,
+        spatz_riscv_instr::VSADD_VX,
+        spatz_riscv_instr::VSADD_VI,
+        spatz_riscv_instr::VSADDU_VV,
+        spatz_riscv_instr::VSADDU_VX,
+        spatz_riscv_instr::VSADDU_VI,
+        spatz_riscv_instr::VSSUB_VV,
+        spatz_riscv_instr::VSSUB_VX,
+        spatz_riscv_instr::VSSUBU_VV,
+        spatz_riscv_instr::VSSUBU_VX,
         spatz_riscv_instr::VAND_VV,
         spatz_riscv_instr::VAND_VX,
         spatz_riscv_instr::VAND_VI,
@@ -274,6 +388,14 @@ module spatz_decoder
         spatz_riscv_instr::VREDMINU_VS,
         spatz_riscv_instr::VREDMAX_VS,
         spatz_riscv_instr::VREDMAXU_VS,
+        spatz_riscv_instr::VMANDN_MM,
+        spatz_riscv_instr::VMAND_MM,
+        spatz_riscv_instr::VMOR_MM,
+        spatz_riscv_instr::VMXOR_MM,
+        spatz_riscv_instr::VMORN_MM,
+        spatz_riscv_instr::VMNAND_MM,
+        spatz_riscv_instr::VMNOR_MM,
+        spatz_riscv_instr::VMXNOR_MM,
         spatz_riscv_instr::VMSEQ_VV,
         spatz_riscv_instr::VMSEQ_VX,
         spatz_riscv_instr::VMSEQ_VI,
@@ -335,6 +457,7 @@ module spatz_decoder
         spatz_riscv_instr::VMERGE_VXM,
         spatz_riscv_instr::VMERGE_VIM,
         spatz_riscv_instr::VMV_V_V,
+        spatz_riscv_instr::VCOMPRESS_VM,
         spatz_riscv_instr::VMV_V_X,
         spatz_riscv_instr::VMV_V_I,
         spatz_riscv_instr::VMV_S_X,
@@ -425,6 +548,28 @@ module spatz_decoder
               spatz_req.op                 = VSUB;
               spatz_req.op_arith.widen_vs1 = 1'b1;
               spatz_req.op_arith.widen_vs2 = 1'b1;
+            end
+
+            spatz_riscv_instr::VSADD_VV,
+            spatz_riscv_instr::VSADD_VX,
+            spatz_riscv_instr::VSADD_VI: begin
+              spatz_req.op = VSADD;
+            end
+
+            spatz_riscv_instr::VSADDU_VV,
+            spatz_riscv_instr::VSADDU_VX,
+            spatz_riscv_instr::VSADDU_VI: begin
+              spatz_req.op = VSADDU;
+            end
+
+            spatz_riscv_instr::VSSUB_VV,
+            spatz_riscv_instr::VSSUB_VX: begin
+              spatz_req.op = VSSUB;
+            end
+
+            spatz_riscv_instr::VSSUBU_VV,
+            spatz_riscv_instr::VSSUBU_VX: begin
+              spatz_req.op = VSSUBU;
             end
 
             // Vector Logic
@@ -790,6 +935,11 @@ module spatz_decoder
               spatz_req.op_arith.is_scalar = decoder_req_i.instr inside {spatz_riscv_instr::VMV_S_X};
             end
 
+            spatz_riscv_instr::VCOMPRESS_VM: begin
+              spatz_req.op = VCOMPRESS;
+              spatz_req.ex_unit = SLD;
+            end
+
             // Vector Slide
             spatz_riscv_instr::VSLIDEUP_VX,
             spatz_riscv_instr::VSLIDEUP_VI: begin
@@ -827,6 +977,38 @@ module spatz_decoder
               end
             end
 
+            spatz_riscv_instr::VMANDN_MM: begin
+              spatz_req.op = VMANDNOT;
+            end
+
+            spatz_riscv_instr::VMAND_MM: begin
+              spatz_req.op = VMAND;
+            end
+
+            spatz_riscv_instr::VMOR_MM: begin
+              spatz_req.op = VMOR;
+            end
+
+            spatz_riscv_instr::VMXOR_MM: begin
+              spatz_req.op = VMXOR;
+            end
+
+          spatz_riscv_instr::VMORN_MM: begin
+              spatz_req.op = VMORNOT;
+            end
+
+          spatz_riscv_instr::VMNAND_MM: begin
+              spatz_req.op = VMNAND;
+            end
+
+          spatz_riscv_instr::VMNOR_MM: begin
+              spatz_req.op = VMNOR;
+            end
+
+          spatz_riscv_instr::VMXNOR_MM: begin
+              spatz_req.op = VMXNOR;
+            end
+
             default: illegal_instr = 1'b1;
           endcase // Arithmetic Instruction Type
         end
@@ -846,6 +1028,9 @@ module spatz_decoder
         end
 
         // Vector floating-point instructions
+        spatz_riscv_instr::VFSQRT_V,
+        spatz_riscv_instr::VFDIV_VV,
+        spatz_riscv_instr::VFDIV_VF,
         spatz_riscv_instr::VFADD_VV,
         spatz_riscv_instr::VFADD_VF,
         spatz_riscv_instr::VFSUB_VV,
@@ -855,6 +1040,17 @@ module spatz_decoder
         spatz_riscv_instr::VFMIN_VF,
         spatz_riscv_instr::VFMAX_VV,
         spatz_riscv_instr::VFMAX_VF,
+        spatz_riscv_instr::VFMERGE_VFM,
+        spatz_riscv_instr::VMFEQ_VV,
+        spatz_riscv_instr::VMFEQ_VF,
+        spatz_riscv_instr::VMFNE_VV,
+        spatz_riscv_instr::VMFNE_VF,
+        spatz_riscv_instr::VMFLT_VV,
+        spatz_riscv_instr::VMFLT_VF,
+        spatz_riscv_instr::VMFLE_VV,
+        spatz_riscv_instr::VMFLE_VF,
+        spatz_riscv_instr::VMFGT_VF,
+        spatz_riscv_instr::VMFGE_VF,
         spatz_riscv_instr::VFSGNJ_VV,
         spatz_riscv_instr::VFSGNJ_VF,
         spatz_riscv_instr::VFSGNJN_VV,
@@ -863,6 +1059,9 @@ module spatz_decoder
         spatz_riscv_instr::VFSGNJX_VF,
         spatz_riscv_instr::VFMUL_VV,
         spatz_riscv_instr::VFMUL_VF,
+`ifdef VENTAGLIO
+        spatz_riscv_instr::VFXMUL_VF,
+`endif
         spatz_riscv_instr::VFMADD_VV,
         spatz_riscv_instr::VFMADD_VF,
         spatz_riscv_instr::VFNMADD_VV,
@@ -908,12 +1107,15 @@ module spatz_decoder
         spatz_riscv_instr::VFWSUB_WF,
         spatz_riscv_instr::VFWMUL_VV,
         spatz_riscv_instr::VFWMUL_VF,
-        // spatz_riscv_instr::VFWDOTP_VV,
-        // spatz_riscv_instr::VFWDOTP_VF,
+        spatz_riscv_instr::VFWDOTP_VV,
+        spatz_riscv_instr::VFWDOTP_VF,
         spatz_riscv_instr::VFWMACC_VV,
         spatz_riscv_instr::VFWMACC_VF,
         spatz_riscv_instr::VFWNMACC_VV,
         spatz_riscv_instr::VFWNMACC_VF,
+`ifdef VENTAGLIO
+        spatz_riscv_instr::VFXMACC_VF,
+`endif
         spatz_riscv_instr::VFWMSAC_VV,
         spatz_riscv_instr::VFWMSAC_VF,
         spatz_riscv_instr::VFWNMSAC_VV,
@@ -950,6 +1152,14 @@ module spatz_decoder
             endcase
 
             unique casez (decoder_req_i.instr)
+              spatz_riscv_instr::VFDIV_VV,
+              spatz_riscv_instr::VFDIV_VF: begin
+                spatz_req.op = VFDIV;
+              end
+
+              spatz_riscv_instr::VFSQRT_V: begin
+                spatz_req.op = VFSQRT;
+              end
               spatz_riscv_instr::VFADD_VV,
               spatz_riscv_instr::VFADD_VF: spatz_req.op = VFADD;
               spatz_riscv_instr::VFSUB_VV: begin
@@ -978,8 +1188,71 @@ module spatz_decoder
                 spatz_req.rm = fpnew_pkg::RTZ;
               end
 
+              spatz_riscv_instr::VFMERGE_VFM: begin
+                spatz_req.op = VFMERGE;
+                spatz_req.rm = fpnew_pkg::RUP;
+                spatz_req.vs2 = arith_s2;
+                spatz_req.use_vs2 = 1'b1;
+                spatz_req.rs1 = decoder_req_i.rs1;
+                spatz_req.use_vs1 = 1'b0;
+              end
+
+              spatz_riscv_instr::VMFEQ_VV,
+              spatz_riscv_instr::VMFEQ_VF: begin
+                spatz_req.op = VFCMP;
+                spatz_req.rm = fpnew_pkg::RDN;
+              end
+
+              spatz_riscv_instr::VMFNE_VV,
+              spatz_riscv_instr::VMFNE_VF: begin
+                spatz_req.op = VFCMP;
+                spatz_req.rm = fpnew_pkg::RUP;
+              end
+
+              spatz_riscv_instr::VMFLT_VV,
+              spatz_riscv_instr::VMFLT_VF: begin
+                spatz_req.op = VFCMP;
+                spatz_req.rm = fpnew_pkg::RTZ;
+              end
+
+              spatz_riscv_instr::VMFGT_VF: begin
+                spatz_req.op = VFCMP;
+                spatz_req.rm = fpnew_pkg::RTZ;
+                //Switch the operands
+                spatz_req.vs2     = arith_s2;
+                spatz_req.use_vs2 = 1'b1;
+                spatz_req.rs1     = decoder_req_i.rs1;
+                spatz_req.use_vs1 = 1'b0;
+
+              end
+
+              spatz_riscv_instr::VMFLE_VV,
+              spatz_riscv_instr::VMFLE_VF: begin
+                spatz_req.op = VFCMP;
+                spatz_req.rm = fpnew_pkg::RNE;
+              end
+
+              spatz_riscv_instr::VMFGE_VF: begin
+                spatz_req.op = VFCMP;
+                spatz_req.rm = fpnew_pkg::RNE;
+                //Switch the operands
+                spatz_req.vs2     = arith_s2;
+                spatz_req.use_vs2 = 1'b1;
+                spatz_req.rs1     = decoder_req_i.rs1;
+                spatz_req.use_vs1 = 1'b0;
+              end
+
               spatz_riscv_instr::VFMUL_VV,
               spatz_riscv_instr::VFMUL_VF: spatz_req.op = VFMUL;
+
+`ifdef VENTAGLIO
+              spatz_riscv_instr::VFXMUL_VF: begin
+                spatz_req.op = VFMUL;
+                spatz_req.op_vtl.use_vtl     = 1'b1;
+                spatz_req.op_vtl.scatter_vd  = 1'b1;
+              end
+`endif
+
               spatz_riscv_instr::VFMACC_VV,
               spatz_riscv_instr::VFMACC_VF,
               spatz_riscv_instr::VFMADD_VV,
@@ -1159,6 +1432,16 @@ module spatz_decoder
                 spatz_req.op_arith.widen_vs1 = 1'b1;
                 spatz_req.op_arith.widen_vs2 = 1'b1;
               end
+`ifdef VENTAGLIO
+              spatz_riscv_instr::VFXMACC_VF: begin
+                spatz_req.op                 = VFMADD;
+                spatz_req.vd_is_src          = 1'b1;
+                spatz_req.op_vtl.use_vtl     = 1'b1;
+                spatz_req.op_vtl.gather_vd   = 1'b1;
+                spatz_req.op_vtl.scatter_vd  = 1'b1;
+                spatz_req.rs2 = decoder_req_i.rs1;
+              end
+`endif
               spatz_riscv_instr::VFWNMACC_VV,
               spatz_riscv_instr::VFWNMACC_VF: begin
                 spatz_req.op                 = VFNMADD;
@@ -1208,6 +1491,108 @@ module spatz_decoder
             endcase
           end
         end
+
+`ifdef VENTAGLIO
+        spatz_riscv_instr::VFXMACC_VRF: begin
+          automatic vreg_t       vd_field  = decoder_req_i.instr[11:7];
+          automatic logic [4:0]  rs1_field = decoder_req_i.instr[19:15];   // FP scalar reg id
+          automatic vreg_t       vs2_field = decoder_req_i.instr[24:20];   // weight vreg
+          automatic vreg_t       vs1_field = decoder_req_i.instr[31:27];   // index vreg
+          automatic logic [1:0]  funct2    = decoder_req_i.instr[26:25];
+
+          // Only fp32 for now; reserve other funct2 codes
+          if (funct2 != 2'b00) illegal_instr = 1'b1;
+
+          spatz_req.op         = VFMADD;
+          spatz_req.ex_unit    = VFU;
+          // spatz_req.vtype.vsew = EW_32;
+          spatz_req.rm         = fpu_rnd_mode_i;
+          spatz_req.fm         = fpu_fmt_mode_i;
+
+          // Accumulator (vd is also a source for FMA)
+          spatz_req.vd         = vd_field;
+          spatz_req.use_vd     = 1'b1;
+          spatz_req.vd_is_src  = 1'b1;
+
+          // Weight goes through the VFU's vs1 path (mirrors VFXMACC_VF wiring)
+          spatz_req.vs1        = vs2_field;
+          spatz_req.use_vs1    = 1'b1;
+
+          // FP scalar register id (e.g., ft0) — VFU reads the value via the FRF
+          spatz_req.rs2        = decoder_req_i.rs1;
+
+          // VTL plumbing
+          spatz_req.op_vtl.use_vtl    = 1'b1;
+          spatz_req.op_vtl.gather_vd  = 1'b1;
+          spatz_req.op_vtl.scatter_vd = 1'b1;
+          spatz_req.op_vtl.idx_vreg   = vs1_field;   // explicit index vreg
+
+          // disable masking
+          spatz_req.op_arith.vm = 1'b1;
+        end
+
+        spatz_riscv_instr::VFXMUL_VRF: begin
+          automatic vreg_t       vd_field  = decoder_req_i.instr[11:7];
+          automatic vreg_t       vs2_field = decoder_req_i.instr[24:20];   // weight
+          automatic vreg_t       vs1_field = decoder_req_i.instr[31:27];   // index
+          automatic logic [1:0]  funct2    = decoder_req_i.instr[26:25];
+
+          // funct2=01 reserved for vfxmul (this op); other values illegal for now
+          if (funct2 != 2'b01) illegal_instr = 1'b1;
+
+          spatz_req.op        = VFMUL;
+          spatz_req.ex_unit   = VFU;
+          spatz_req.rm        = fpu_rnd_mode_i;
+          spatz_req.fm        = fpu_fmt_mode_i;
+
+          // Result vreg (write-only — no accumulation, vd_is_src stays 0)
+          spatz_req.vd        = vd_field;
+          spatz_req.use_vd    = 1'b1;
+
+          // Weight goes through VFU's vs1 path (mirrors VFXMACC_VRF wiring)
+          spatz_req.vs1       = vs2_field;
+          spatz_req.use_vs1   = 1'b1;
+
+          // FP scalar value (substituted upstream by FPU sequencer via use_fs1)
+          spatz_req.rs2       = decoder_req_i.rs1;
+
+          // VTL plumbing — scatter only (no gather of old vd since vd is write-only).
+          // vd is NOT zeroed by this instruction; the kernel must issue
+          // `vventclr` once per outer iteration to clear the ventaglio bank.
+          spatz_req.op_vtl.use_vtl    = 1'b1;
+          spatz_req.op_vtl.scatter_vd = 1'b1;
+          // op_vtl.gather_vd intentionally NOT set
+          spatz_req.op_vtl.idx_vreg   = vs1_field;
+
+          // disable masking
+          spatz_req.op_arith.vm = 1'b1;
+        end
+
+        // vventclr — zero the entire ventaglio bank. Issued once per outer
+        // (or middle) loop iteration to clear residue from the previous
+        // accumulator group. Standalone op: no vd/vs operands; ventaglio
+        // walks every bank cell and writes 0. Routed via ex_unit=SLD so it
+        // bypasses the VFU and retires through ventaglio's vtl_rsp_o.
+        spatz_riscv_instr::VVENTCLR: begin
+          automatic logic [1:0] funct2 = decoder_req_i.instr[26:25];
+
+          if (funct2 != 2'b11) illegal_instr = 1'b1;
+
+          spatz_req.ex_unit         = SLD;
+          // No operands. Disable all vd/vs use so the controller's scoreboard
+          // doesn't introduce false RAW deps.
+          spatz_req.use_vd          = 1'b0;
+          spatz_req.use_vs1         = 1'b0;
+          spatz_req.use_vs2         = 1'b0;
+
+          // VTL plumbing
+          spatz_req.op_vtl.use_vtl       = 1'b1;
+          spatz_req.op_vtl.clear_buffer  = 1'b1;
+
+          // disable masking
+          spatz_req.op_arith.vm = 1'b1;
+        end
+`endif // VENTAGLIO
 
         // Move to the scalar FP RF
         spatz_riscv_instr::VFMV_F_S: begin
@@ -1378,6 +1763,8 @@ module spatz_decoder
         end
 
         // Scalar half-precision floating-point instructions
+        spatz_riscv_instr::FDIV_H,
+        spatz_riscv_instr::FSQRT_H,
         spatz_riscv_instr::FADD_H,
         spatz_riscv_instr::FSUB_H,
         spatz_riscv_instr::FMUL_H,
@@ -1413,6 +1800,8 @@ module spatz_decoder
             spatz_req.vtype.vsew         = EW_16;
 
             unique casez (decoder_req_i.instr)
+              spatz_riscv_instr::FDIV_H  : spatz_req.op = VFDIV;
+              spatz_riscv_instr::FSQRT_H : spatz_req.op = VFSQRT;
               spatz_riscv_instr::FADD_H : spatz_req.op = VFADD;
               spatz_riscv_instr::FSUB_H : begin
                 spatz_req.op  = VFSUB;
@@ -1483,6 +1872,8 @@ module spatz_decoder
         end
 
         // Scalar single-precision floating-point instructions
+        spatz_riscv_instr::FDIV_S,
+        spatz_riscv_instr::FSQRT_S,
         spatz_riscv_instr::FADD_S,
         spatz_riscv_instr::FSUB_S,
         spatz_riscv_instr::FMUL_S,
@@ -1518,6 +1909,8 @@ module spatz_decoder
             spatz_req.vtype.vsew         = EW_32;
 
             unique casez (decoder_req_i.instr)
+              spatz_riscv_instr::FDIV_S  : spatz_req.op = VFDIV;
+              spatz_riscv_instr::FSQRT_S : spatz_req.op = VFSQRT;
               spatz_riscv_instr::FADD_S : spatz_req.op = VFADD;
               spatz_riscv_instr::FSUB_S : begin
                 spatz_req.op  = VFSUB;
@@ -1588,6 +1981,8 @@ module spatz_decoder
         end
 
         // Scalar double-precision floating point instructions
+        spatz_riscv_instr::FDIV_D,
+        spatz_riscv_instr::FSQRT_D,
         spatz_riscv_instr::FADD_D,
         spatz_riscv_instr::FSUB_D,
         spatz_riscv_instr::FMUL_D,
@@ -1621,6 +2016,8 @@ module spatz_decoder
             spatz_req.vtype.vsew         = EW_64;
 
             unique casez (decoder_req_i.instr)
+              spatz_riscv_instr::FDIV_D  : spatz_req.op = VFDIV;
+              spatz_riscv_instr::FSQRT_D : spatz_req.op = VFSQRT;
               spatz_riscv_instr::FADD_D : spatz_req.op = VFADD;
               spatz_riscv_instr::FSUB_D : begin
                 spatz_req.op  = VFSUB;
@@ -1708,7 +2105,11 @@ module spatz_decoder
             spatz_riscv_instr::CSR_VLENB,
             spatz_riscv_instr::CSR_VXSAT,
             spatz_riscv_instr::CSR_VXRM,
-            spatz_riscv_instr::CSR_VCSR: begin
+            spatz_riscv_instr::CSR_VCSR,
+            spatz_riscv_instr::CSR_VTLREG,
+            spatz_riscv_instr::CSR_VTLIDXW,
+            spatz_riscv_instr::CSR_VTLBLKS,
+            spatz_riscv_instr::CSR_VTLRATIO: begin
               spatz_req.op_csr.addr = csr_addr;
             end
             default: illegal_instr = 1'b1;
@@ -1717,21 +2118,55 @@ module spatz_decoder
           // Check type of CSR access (read/write)
           unique casez (decoder_req_i.instr)
             spatz_riscv_instr::CSRRW,
-            spatz_riscv_instr::CSRRWI:
+            spatz_riscv_instr::CSRRWI: begin
               if (csr_addr == spatz_riscv_instr::CSR_VSTART) begin
                 spatz_req.use_rd              = csr_rd != '0;
                 spatz_req.op_cfg.write_vstart = 1'b1;
               end
 
+              // This instruction is to config VTL status
+              // We set the bit in op_cfg (not the op_vtl field)
+              if (csr_addr == spatz_riscv_instr::CSR_VTLREG) begin
+                spatz_req.use_rd              = csr_rd != '0;
+                spatz_req.op_cfg.vtl_redirect = 1'b1;
+              end
+
+              if (csr_addr == spatz_riscv_instr::CSR_VTLIDXW) begin
+                spatz_req.use_rd                     = csr_rd != '0;
+                spatz_req.op_cfg.set_vtl_index_width = 1'b1;
+              end
+
+              if (csr_addr == spatz_riscv_instr::CSR_VTLBLKS) begin
+                spatz_req.use_rd                  = csr_rd != '0;
+                spatz_req.op_cfg.set_vtl_blk_size = 1'b1;
+              end
+
+              if (csr_addr == spatz_riscv_instr::CSR_VTLRATIO) begin
+                spatz_req.use_rd              = csr_rd != '0;
+                spatz_req.op_cfg.set_vtl_ratio = 1'b1;
+              end
+
+              if (csr_addr == spatz_riscv_instr::CSR_VXSAT) begin
+                spatz_req.use_rd             = csr_rd != '0;
+                spatz_req.op_cfg.write_vxsat = 1'b1;
+              end
+            end
+
             spatz_riscv_instr::CSRRS,
-            spatz_riscv_instr::CSRRSI:
+            spatz_riscv_instr::CSRRSI: begin
               if (csr_addr == spatz_riscv_instr::CSR_VSTART)
                 spatz_req.op_cfg.set_vstart = csr_rs1 != '0;
+              if (csr_addr == spatz_riscv_instr::CSR_VXSAT)
+                spatz_req.op_cfg.set_vxsat = csr_rs1 != '0;
+            end
 
             spatz_riscv_instr::CSRRC,
-            spatz_riscv_instr::CSRRCI:
+            spatz_riscv_instr::CSRRCI: begin
               if (csr_addr == spatz_riscv_instr::CSR_VSTART)
                 spatz_req.op_cfg.clear_vstart = csr_rs1 != '0;
+              if (csr_addr == spatz_riscv_instr::CSR_VXSAT)
+                spatz_req.op_cfg.clear_vxsat = csr_rs1 != '0;
+            end
 
             default:
               illegal_instr = 1'b1;
@@ -1744,6 +2179,7 @@ module spatz_decoder
         spatz_riscv_instr::VSETIVLI: begin
           automatic vreg_t setvl_rs1 = decoder_req_i.instr[19:15];
           automatic vreg_t setvl_rd  = decoder_req_i.instr[11:7];
+          automatic logic is_vsetivli = (decoder_req_i.instr[31:30] == 2'b11);
 
           spatz_req.rd      = setvl_rd;
           spatz_req.use_rd  = 1'b1;
@@ -1751,27 +2187,32 @@ module spatz_decoder
           spatz_req.ex_unit = CON;
 
           // Extract vtype
-          if (decoder_req_i.instr[31] == 1'b0) begin
-            spatz_req.vtype = {1'b0, decoder_req_i.instr[27:20]};
+          if (decoder_req_i.instr[31] == 1'b0) begin // vsetvli
+            spatz_req.vtype = {decoder_req_i.instr[30:28] != '0, decoder_req_i.instr[27:20]};
             spatz_req.rs1   = decoder_req_i.rs1;
-          end else if (decoder_req_i.instr[31:30] == 2'b11) begin
-            spatz_req.vtype = {1'b0, decoder_req_i.instr[27:20]};
+          end else if (decoder_req_i.instr[31:30] == 2'b11) begin // vsetivli
+            spatz_req.vtype = {decoder_req_i.instr[29:28] != '0, decoder_req_i.instr[27:20]};
             spatz_req.rs1   = elen_t'(setvl_rs1);
-          end else if (decoder_req_i.instr[31:25] == 7'b1000000) begin
-            spatz_req.vtype = {1'b0, decoder_req_i.rs2[7:0]};
+          end else if (decoder_req_i.instr[31:25] == 7'b1000000) begin // vsetvl
+            spatz_req.vtype = {decoder_req_i.rs2[31:8] != '0, decoder_req_i.rs2[7:0]}; // reserved bits and vill
             spatz_req.rs1   = decoder_req_i.rs1;
           end else begin
             illegal_instr = 1'b1;
           end
 
+          // Note: For vsetivli instruction doesn't follow the rules of vsetvl and vsetvli instructions when rs1=0
           // Set to maxvl or new desired value
-          spatz_req.rs1            = (setvl_rs1 == 0 && setvl_rd != 0) ? '1 : spatz_req.rs1;
+          spatz_req.rs1            = (!is_vsetivli && setvl_rs1 == 0 && setvl_rd != 0) ? '1 : spatz_req.rs1;
           // Keep vl
-          spatz_req.op_cfg.keep_vl = setvl_rs1 == '0 && setvl_rd == '0;
+          spatz_req.op_cfg.keep_vl = !is_vsetivli && setvl_rs1 == '0 && setvl_rd == '0;
         end
 
         default: illegal_instr = 1'b1;
       endcase // Opcodes
+
+      // Check EMUL / NFIELDS legality for loads and stores (pre-computed in emul_pre_check)
+      if (spatz_req.ex_unit == LSU && (spatz_req.nf != 0) && emul_illegal_cand)
+        illegal_instr = 1'b1;
 
       // Add correct reset_vstart value
       spatz_req.op_cfg.reset_vstart = illegal_instr ? 1'b0 : reset_vstart;

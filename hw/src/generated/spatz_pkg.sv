@@ -9,6 +9,7 @@
 package spatz_pkg;
 
   import rvv_pkg::*;
+  import vtl_pkg::*;
   import cc_pkg::idx_width;
 
   //////////////////
@@ -68,8 +69,18 @@ package spatz_pkg;
   // Depends on whether we have a FP regfile or not
   localparam int GPRWidth = FPU ? 6 : 5;
 
-  // Number of parallel vector instructions
+  // Number of parallel vector instructions. Ventaglio needs more in-flight
+  // slots (vfx, vlx32, vventclr can stack with regular vector ops) so the
+  // scoreboard is widened to 8 when VENTAGLIO is defined; otherwise stays
+  // at the upstream default of 4.
+`ifdef VENTAGLIO
+  localparam int unsigned NrParallelInstructions = 8;
+`else
   localparam int unsigned NrParallelInstructions = 4;
+`endif
+
+  localparam bit divsqrt_is_shared = 1;
+
 
   // Largest element width that Spatz supports
   localparam vew_e MAXEW = RVD ? EW_64 : EW_32;
@@ -82,7 +93,11 @@ package spatz_pkg;
   //////////////////////
 
   // Vector length register
+`ifdef VENTAGLIO
+  typedef logic [$clog2(MAXVL+1)+1:0] vlen_t;
+`else
   typedef logic [$clog2(MAXVL+1)-1:0] vlen_t;
+`endif
   // Vector register
   typedef logic [$clog2(NRVREG)-1:0] vreg_t;
 
@@ -106,11 +121,11 @@ package spatz_pkg;
   // Vector operations
   typedef enum logic [6:0] {
     // Arithmetic and logic instructions
-    VADD, VSUB, VADC, VSBC, VRSUB, VMINU, VMIN, VMAXU, VMAX, VAND, VOR, VXOR,
+    VADD, VSUB, VADC, VSBC, VRSUB, VMINU, VMIN, VMAXU, VMAX, VAND, VOR, VXOR, VSADD, VSADDU, VSSUB, VSSUBU,
     // Shifts,
     VSLL, VSRL, VSRA, VNSRL, VNSRA,
-    // Merge and Move
-    VMERGE, VMV,
+    // Merge, Move, Compress
+    VMERGE, VMV, VCOMPRESS,
     // Mul/Mul-Add
     VMUL, VMULH, VMULHU, VMULHSU, VMACC, VNMSAC, VMADD, VNMSUB,
     // Div
@@ -124,18 +139,23 @@ package spatz_pkg;
     // Slide instructions
     VSLIDEUP, VSLIDEDOWN,
     // Load instructions
-    VLE, VLSE, VLXE,
+    VLE, VLSE, VLXE, VLSEG,
+    // Ventaglio (VTL) custom load: vlx32.v — indexed load whose index
+    // vreg lives in the VTL bank rather than the regular VRF.
+    VLX,
     // Store instructions
-    VSE, VSSE, VSXE,
+    VSE, VSSE, VSXE, VSSEG,
     // Config instruction
     VCFG,
     // VCSR
     VCSR,
     // Floating point instructions
-    VFADD, VFSUB, VFMUL,
-    VFMINMAX, VFSGNJ, VFCMP, VFCLASS,
+    VFADD, VFDIV, VFSQRT, VFSUB, VFMUL,
+    VFMINMAX, VFSGNJ, VFMERGE, VFCMP, VFCLASS,
     VF2I, VF2U, VI2F, VU2F, VF2F,
-    VFMADD, VFMSUB, VFNMSUB, VFNMADD, VSDOTP
+    VFMADD, VFMSUB, VFNMSUB, VFNMADD, VSDOTP,
+    // Ventaglio indexed fused-multiply ops (vfxmacc.vrf / vfxmul.vrf)
+    VFXMADD
   } op_e;
 
   // Execution units
@@ -160,6 +180,15 @@ package spatz_pkg;
     logic set_vstart;
     logic clear_vstart;
     logic reset_vstart;
+    logic write_vxsat;
+    logic set_vxsat;
+    logic clear_vxsat;
+    // Ventaglio (VTL) CSR control flags. Decoded from the vcsr immediates
+    // 0x7c3..0x7c6; consumed in the controller's proc_vcsr block.
+    logic vtl_redirect;          // 0x7c3: write VTL vreg bitmap
+    logic set_vtl_index_width;   // 0x7c4: encode IDXW_*
+    logic set_vtl_blk_size;      // 0x7c5: encode BLK_*
+    logic set_vtl_ratio;         // 0x7c6: encode SP_RATIO_*
   } op_cfg_t;
 
   typedef struct packed {
@@ -184,6 +213,7 @@ package spatz_pkg;
   typedef struct packed {
     logic vm;
     logic is_load;
+    logic is_ordered;
     vew_e ew;
   } op_mem_t;
 
@@ -193,12 +223,47 @@ package spatz_pkg;
     logic vmv;
   } op_sld_t;
 
+  ////////////////////////////////////
+  // Ventaglio (VTL) operand details //
+  ////////////////////////////////////
+  // The sparse-format config CSRs (set via vcsr 0x7c4..0x7c6). Live in
+  // every spatz_req so the controller and ventaglio see a consistent
+  // snapshot of the format in effect when the op was issued.
+  typedef struct packed {
+    sp_idxw_e  sp_cfg_index_width;
+    // TODO: planned for future sparse-format BLK_SIZE configurability;
+    // currently set from `csrwi 0x7c5` but not consumed by any datapath.
+    sp_blk_e   sp_cfg_blk_size;
+    sp_ratio_e sp_cfg_ratio;
+  } sp_cfg_t;
+
+  // Per-op VTL operand metadata. Set by the decoder for vfxmacc.vrf /
+  // vfxmul.vrf / vlx32.v / vventclr; left at all-zero for any op that
+  // doesn't touch the Ventaglio bank. Consumed by the controller's
+  // scoreboard (vtl_table) and by ventaglio itself.
+  typedef struct packed {
+    logic vm;
+
+    // general flag
+    logic use_vtl;       // any operand go through VTL
+    logic is_load_idx;   // vlx32.v: this load targets the VTL bank's index vreg
+
+    logic gather_vd;     // vfx ops with vd_is_src: pre-gather old vd
+    logic scatter_vd;    // vfx ops: scatter result back through index
+    logic clear_buffer;  // vventclr: zero the entire ventaglio bank
+
+    vreg_t old_vd;       // decoded vd (before VTL ratio remap)
+    vreg_t idx_vreg;     // explicit index vreg for vfxmacc.vrf / vfxmul.vrf
+    sp_cfg_t sp_cfg;
+  } op_vtl_t;
+
   // Result from decoder
   typedef struct packed {
     // Instruction ID
     spatz_id_t id;
 
     // Used vector registers
+    logic [2:0] nf;
     vreg_t vs1;
     logic use_vs1;
     vreg_t vs2;
@@ -231,6 +296,7 @@ package spatz_pkg;
     op_arith_t op_arith;
     op_mem_t op_mem;
     op_sld_t op_sld;
+    op_vtl_t op_vtl;
 
     // Spatz config details
     vtype_t vtype;
@@ -342,8 +408,8 @@ package spatz_pkg;
   //  FPU Configuration  //
   /////////////////////////
 
-  // No support for floating-point division and square-root for now
-  localparam bit FDivSqrt = 1'b0;
+  // Support for floating-point division and square-root
+  localparam bit FDivSqrt = 1'b1;
 
   localparam int unsigned FLEN = RVD ? 64 : 32;
 
@@ -400,6 +466,18 @@ package spatz_pkg;
     logic [1:0] mantissa;
   } spatz_fp8_t;
 
+  typedef struct packed {
+    logic [15:15] sign;
+    logic [14:7] exponent;
+    logic [6:0] mantissa;
+  } spatz_fp16alt_t;
+
+  typedef struct packed {
+    logic [7:7] sign;
+    logic [6:3] exponent;
+    logic [2:0] mantissa;
+  } spatz_fp8alt_t;
+
   function automatic spatz_fp64_t widen_fp32_to_fp64(spatz_fp32_t operand);
     widen_fp32_to_fp64.sign     = operand.sign;
     widen_fp32_to_fp64.exponent = int'(operand.exponent - 127) + 1023;
@@ -417,5 +495,73 @@ package spatz_pkg;
     widen_fp8_to_fp16.exponent = operand.exponent;
     widen_fp8_to_fp16.mantissa = {operand.mantissa, 8'b0};
   endfunction
+
+  function automatic spatz_fp16alt_t widen_fp8_to_fp16alt(spatz_fp8_t operand);
+    widen_fp8_to_fp16alt.sign     = operand.sign;
+    widen_fp8_to_fp16alt.exponent = (operand.exponent == '0) ? '0 : operand.exponent + 112;
+    widen_fp8_to_fp16alt.mantissa = {operand.mantissa, 5'b0};
+  endfunction
+
+  function automatic spatz_fp16_t widen_fp8alt_to_fp16(spatz_fp8alt_t operand);
+    widen_fp8alt_to_fp16.sign = operand.sign;
+    widen_fp8alt_to_fp16.exponent = operand.exponent + 8;
+    widen_fp8alt_to_fp16.mantissa = {operand.mantissa, 7'b0};
+  endfunction
+
+  function automatic spatz_fp16alt_t widen_fp8alt_to_fp16alt(spatz_fp8alt_t operand);
+    widen_fp8alt_to_fp16alt.sign = operand.sign;
+    widen_fp8alt_to_fp16alt.exponent = operand.exponent + 120;
+    widen_fp8alt_to_fp16alt.mantissa = {operand.mantissa, 4'b0};
+  endfunction
+
+  function automatic spatz_fp32_t widen_fp16alt_to_fp32(spatz_fp16alt_t operand);
+    widen_fp16alt_to_fp32.sign = operand.sign;
+    widen_fp16alt_to_fp32.exponent = operand.exponent;
+    widen_fp16alt_to_fp32.mantissa = {operand.mantissa, 16'b0};
+  endfunction
+
+  //////////////
+  // DIV SQRT //
+  //////////////
+
+  // Return a copy of `base` with the DIVSQRT unit class disabled across all formats.
+  function automatic fpnew_pkg::fpu_implementation_t without_divsqrt(
+      input fpnew_pkg::fpu_implementation_t base);
+    fpnew_pkg::fpu_implementation_t tmp = base;
+    tmp.UnitTypes[1] = '{default: fpnew_pkg::DISABLED};
+    return tmp;
+  endfunction
+
+
+
+  //////////////////////////////
+  // Ventaglio Configurations //
+  //////////////////////////////
+
+  // Ventaglio internal wide datapath. By default Ventaglio supports 4x
+  // scatter/gather; the bank is sliced into VENTAGLIO_WFACTOR channels.
+  localparam int unsigned VENTAGLIO_WFACTOR     = `ifdef VENTAGLIO_WFACTOR `VENTAGLIO_WFACTOR `else 4 `endif;
+  // Buffer size in bit. By default 8192 (8K-bit).
+  localparam int unsigned VENTAGLIO_BUFFER_SIZE = `ifdef VENTAGLIO_BUFFER_SIZE `VENTAGLIO_BUFFER_SIZE `else 8192 `endif;
+
+  // Ventaglio wide datapath types (one element per channel slot)
+  typedef logic [VENTAGLIO_WFACTOR*N_FU*ELENB-1:0] ventaglio_wide_be_t;
+  typedef logic [VENTAGLIO_WFACTOR*N_FU*ELEN-1:0]  ventaglio_wide_data_t;
+  // Ventaglio narrow datapath types (one channel slot)
+  typedef logic                   [N_FU*ELENB-1:0] ventaglio_narrow_be_t;
+  typedef logic                   [N_FU*ELEN-1:0]  ventaglio_narrow_data_t;
+
+  // Buffer layout:
+  // | ------------------------------ Buffer ------------------------------- |
+  // | --- Channel --- | --- Channel --- | --- Channel --- | --- Channel --- |
+  // | -Bank- | -Bank- | -Bank- | -Bank- | -Bank- | -Bank- | -Bank- | -Bank- |
+  //
+  // VTGNrChannels represents the max asymmetric bandwidth ratio (1:4 -> 4,
+  // 1:2 -> 2). Default 4 (= 1:4 support).
+  localparam int unsigned VTGNrChannels         = VENTAGLIO_WFACTOR;
+  localparam int unsigned VTGNrBanksPerChannel  = N_FU;
+  localparam int unsigned VTGChannelWidth       = VTGNrBanksPerChannel * ELEN;
+  localparam int unsigned VTGChannelBWidth      = VTGNrBanksPerChannel * ELENB;
+  localparam int unsigned VTGNrWordsPerChannel  = VENTAGLIO_BUFFER_SIZE / (VTGNrChannels * VTGChannelWidth);
 
 endpackage : spatz_pkg

@@ -420,10 +420,18 @@ module spatz_fpu_sequencer
         end
 
         // Vector instructions with FP scalar operand
+        spatz_riscv_instr::VFDIV_VF,
         spatz_riscv_instr::VFADD_VF,
         spatz_riscv_instr::VFSUB_VF,
         spatz_riscv_instr::VFMIN_VF,
         spatz_riscv_instr::VFMAX_VF,
+        spatz_riscv_instr::VFMERGE_VFM,
+        spatz_riscv_instr::VMFEQ_VF,
+        spatz_riscv_instr::VMFNE_VF,
+        spatz_riscv_instr::VMFLT_VF,
+        spatz_riscv_instr::VMFLE_VF,
+        spatz_riscv_instr::VMFGT_VF,
+        spatz_riscv_instr::VMFGE_VF,
         spatz_riscv_instr::VFSGNJ_VF,
         spatz_riscv_instr::VFSGNJN_VF,
         spatz_riscv_instr::VFSGNJX_VF,
@@ -432,12 +440,16 @@ module spatz_fpu_sequencer
         spatz_riscv_instr::VFMV_V_F,
         spatz_riscv_instr::VFMV_S_F,
         spatz_riscv_instr::VFMUL_VF,
+        spatz_riscv_instr::VFXMUL_VF,
         spatz_riscv_instr::VFRSUB_VF,
         spatz_riscv_instr::VFMADD_VF,
         spatz_riscv_instr::VFNMADD_VF,
         spatz_riscv_instr::VFMSUB_VF,
         spatz_riscv_instr::VFNMSUB_VF,
         spatz_riscv_instr::VFMACC_VF,
+        spatz_riscv_instr::VFXMACC_VF,
+        spatz_riscv_instr::VFXMACC_VRF,
+        spatz_riscv_instr::VFXMUL_VRF,
         spatz_riscv_instr::VFNMACC_VF,
         spatz_riscv_instr::VFMSAC_VF,
         spatz_riscv_instr::VFNMSAC_VF,
@@ -449,8 +461,8 @@ module spatz_fpu_sequencer
         spatz_riscv_instr::VFWMACC_VF,
         spatz_riscv_instr::VFWNMACC_VF,
         spatz_riscv_instr::VFWMSAC_VF,
-        // spatz_riscv_instr::VFWDOTP_VF,
-        spatz_riscv_instr::VFWNMSAC_VF: begin
+        spatz_riscv_instr::VFWNMSAC_VF,
+        spatz_riscv_instr::VFWDOTP_VF: begin
           if (RVF) begin
             use_fs1 = 1'b1;
           end else begin
@@ -594,6 +606,7 @@ module spatz_fpu_sequencer
   logic is_vector_load;
   assign is_vector_load = issue_req_i.data_op inside
     {spatz_riscv_instr::VLE8_V, spatz_riscv_instr::VLE16_V, spatz_riscv_instr::VLE32_V, spatz_riscv_instr::VLE64_V,
+    spatz_riscv_instr::VLX8_V, spatz_riscv_instr::VLX16_V, spatz_riscv_instr::VLX32_V, spatz_riscv_instr::VLX64_V,
     spatz_riscv_instr::VLSE8_V, spatz_riscv_instr::VLSE16_V, spatz_riscv_instr::VLSE32_V, spatz_riscv_instr::VLSE64_V,
     spatz_riscv_instr::VLOXEI8_V, spatz_riscv_instr::VLOXEI16_V, spatz_riscv_instr::VLOXEI32_V, spatz_riscv_instr::VLOXEI64_V,
     spatz_riscv_instr::VLUXEI8_V, spatz_riscv_instr::VLUXEI16_V, spatz_riscv_instr::VLUXEI32_V, spatz_riscv_instr::VLUXEI64_V};

@@ -25,7 +25,7 @@ endif()
 add_compile_options(-O3 -g -ffunction-sections)
 
 # Platform sources
-if(SPATZ_CLUSTER_CFG MATCHES "^(spatz_cluster\.(default|mempool|smallvrf|32b|doublebw)\.dram)\.hjson$")
+if(SPATZ_CLUSTER_CFG MATCHES "^(spatz_cluster\.(default|mempool|smallvrf|32b|doublebw|ventaglio)\.dram)\.hjson$")
   set(_plat_folder "standalone")
 elseif("${SPATZ_CLUSTER_CFG}" MATCHES "^spatz_cluster.carfield\\.(l2|dram)\\.hjson$")
   set(_plat_folder "cheshire")
@@ -60,6 +60,8 @@ set(MEM_SPATZ_CLUSTER_SMALLVRF_DRAM_HJSON_ORIGIN 0x80000000)
 set(MEM_SPATZ_CLUSTER_SMALLVRF_DRAM_HJSON_SIZE   0x80000000)
 set(MEM_SPATZ_CLUSTER_DOUBLEBW_DRAM_HJSON_ORIGIN    0x80000000)
 set(MEM_SPATZ_CLUSTER_DOUBLEBW_DRAM_HJSON_SIZE      0x80000000)
+set(MEM_SPATZ_CLUSTER_VENTAGLIO_DRAM_HJSON_ORIGIN   0x80000000)
+set(MEM_SPATZ_CLUSTER_VENTAGLIO_DRAM_HJSON_SIZE     0x80000000)
 set(MEM_SPATZ_CLUSTER_CARFIELD_L2_HJSON_ORIGIN   0x78000000)
 set(MEM_SPATZ_CLUSTER_CARFIELD_L2_HJSON_SIZE     0x00400000)
 set(MEM_SPATZ_CLUSTER_CARFIELD_DRAM_HJSON_ORIGIN 0x80000000)
@@ -110,17 +112,6 @@ message(STATUS "Using common linker script: ${LINKER_SCRIPT}")
 
 # OpenMP
 set(OMPSTATIC_NUMTHREADS "0" CACHE STRING "If set to a non-zero value the OpenMP runtime is optimized to the number of cores")
-
-
-if(RUNTIME_TRACE)
-    # Enable runtime tracing
-    add_compile_definitions(__SNRT_USE_TRACE)
-endif()
-
-if(RUNTIME_PRINT)
-    # Enable runtime debugging with printfs
-    add_compile_definitions(__SNRT_USE_PRINT)
-endif()
 
 include_directories(
     include
@@ -201,6 +192,7 @@ add_snitch_test(barrier tests/barrier.c)
 add_snitch_test(fence_i tests/fence_i.c)
 add_snitch_test(interrupt-local tests/interrupt-local.c)
 add_snitch_test(printf_simple tests/printf_simple.c)
+add_snitch_test(l3alloc tests/l3alloc.c)
 
 # RTL only tests
 if(SNITCH_RUNTIME STREQUAL "snRuntime-cluster")

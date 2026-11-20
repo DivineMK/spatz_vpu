@@ -22,6 +22,18 @@ set(CMAKE_TOOLCHAIN_FILE toolchain-llvm CACHE STRING "Toolchain to use")
 # Select to build the tests
 set(BUILD_TESTS OFF CACHE BOOL "Build test executables")
 
+# Select TRACE option
+if(RUNTIME_TRACE)
+    # Enable runtime tracing
+    add_compile_definitions(__SNRT_USE_TRACE)
+endif()
+
+# Select PRINT option
+if(RUNTIME_PRINT)
+    # Enable runtime debugging with printfs
+    add_compile_definitions(__SNRT_USE_PRINT)
+endif()
+
 macro(add_snitch_library name)
     add_library(${ARGV})
     add_custom_command(
@@ -54,12 +66,12 @@ macro(add_snitch_test_executable name)
 endmacro()
 
 macro(add_snitch_raw_test_rtl test_name target_name)
-  add_test(NAME ${SNITCH_TEST_PREFIX}rtl-${test_name} COMMAND ${SNITCH_SIMULATOR} $<TARGET_FILE:${target_name}>)
-  set_property(TEST ${SNITCH_TEST_PREFIX}rtl-${test_name}
+  add_test(NAME ${test_name} COMMAND ${SNITCH_SIMULATOR} $<TARGET_FILE:${target_name}>)
+  set_property(TEST ${test_name}
     PROPERTY LABELS ${SNITCH_TEST_PREFIX})
-  set_tests_properties(${SNITCH_TEST_PREFIX}rtl-${test_name} PROPERTIES TIMEOUT ${SIMULATOR_TIMEOUT})
-  set_tests_properties(${SNITCH_TEST_PREFIX}rtl-${test_name} PROPERTIES PASS_REGULAR_EXPRESSION "SUCCESS;PASS")
-  set_tests_properties(${SNITCH_TEST_PREFIX}rtl-${test_name} PROPERTIES FAIL_REGULAR_EXPRESSION "FAILURE")
+  set_tests_properties(${test_name} PROPERTIES TIMEOUT ${SIMULATOR_TIMEOUT})
+  set_tests_properties(${test_name} PROPERTIES PASS_REGULAR_EXPRESSION "SUCCESS;PASS")
+  set_tests_properties(${test_name} PROPERTIES FAIL_REGULAR_EXPRESSION "FAILURE")
 endmacro()
 
 macro(add_snitch_test_rtl name)

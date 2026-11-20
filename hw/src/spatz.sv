@@ -167,6 +167,7 @@ module spatz import spatz_pkg::*; import rvv_pkg::*; import fpnew_pkg::*; import
   logic     vfu_rsp_ready;
   logic     vfu_rsp_valid, vfu_rsp_buf_valid;
   vfu_rsp_t vfu_rsp, vfu_rsp_buf;
+  logic     vfu_vxsat;
 
   logic      vlsu_req_ready;
   logic      vlsu_rsp_valid, vlsu_rsp_buf_valid;
@@ -175,6 +176,16 @@ module spatz import spatz_pkg::*; import rvv_pkg::*; import fpnew_pkg::*; import
   logic       vsldu_req_ready;
   logic       vsldu_rsp_valid;
   vsldu_rsp_t vsldu_rsp;
+
+`ifdef VENTAGLIO
+  // VTL gets its own control-path handshakes to the controller. Sharing
+  // the physical VRF port with VSLDU does not extend to admit/retire —
+  // the controller has to know which unit took an op and which unit is
+  // retiring it.
+  logic       vtl_req_ready;
+  logic       vtl_rsp_valid;
+  vsldu_rsp_t vtl_rsp;
+`endif
 
   // Buffer structure to track data information for writes from FPU and VLSU to VRF
   // When the responses from EX units are not committed to the VRF,
@@ -426,11 +437,35 @@ module spatz import spatz_pkg::*; import rvv_pkg::*; import fpnew_pkg::*; import
   logic      [NrWritePorts-1:0] vrf_we;
   vrf_be_t   [NrWritePorts-1:0] vrf_wbe, vrf_wbe_buf;
   logic      [NrWritePorts-1:0] vrf_wvalid;
+`ifdef VENTAGLIO
+  logic      [NrWritePorts-1:0] vrf_vtl_redirect_write;
+`endif
   // Read ports
   vrf_addr_t [NrReadPorts-1:0]  vrf_raddr;
   logic      [NrReadPorts-1:0]  vrf_re;
   vrf_data_t [NrReadPorts-1:0]  vrf_rdata;
   logic      [NrReadPorts-1:0]  vrf_rvalid;
+`ifdef VENTAGLIO
+  logic      [NrReadPorts-1:0]  vrf_vtl_redirect_read;
+
+  // Per-vreg "writer in flight" — sourced from controller, consumed by Ventaglio
+  // for prefetch gating. Combinational from controller's write_table_q.valid.
+  logic      [NRVREG-1:0]       vreg_write_pending;
+
+  // VTL-VRF forwarding path
+  vrf_addr_t                    vrf_vtl_waddr;
+  vrf_data_t                    vrf_vtl_wdata;
+  logic                         vrf_vtl_we;
+  vrf_be_t                      vrf_vtl_wbe;
+  logic                         vrf_vtl_wvalid;
+  logic                         vrf_vtl_wscatter_en;
+  // Read ports
+  vrf_addr_t                    vrf_vtl_raddr;
+  logic                         vrf_vtl_re;
+  vrf_data_t                    vrf_vtl_rdata;
+  logic                         vrf_vtl_rvalid;
+  logic                         vrf_vtl_rgather_en;
+`endif
 
   spatz_vrf #(
     .NrReadPorts (NrReadPorts ),
@@ -454,6 +489,24 @@ module spatz import spatz_pkg::*; import rvv_pkg::*; import fpnew_pkg::*; import
     .re_i            (vrf_re        ),
     .rdata_o         (vrf_rdata     ),
     .rvalid_o        (vrf_rvalid    )
+`ifdef VENTAGLIO
+    ,
+    .vtl_redirect_write_i (vrf_vtl_redirect_write),
+    .vtl_redirect_read_i  (vrf_vtl_redirect_read ),
+    // master ports to VTL (write side)
+    .waddr_o        (vrf_vtl_waddr),
+    .wdata_o        (vrf_vtl_wdata),
+    .we_o           (vrf_vtl_we),
+    .wbe_o          (vrf_vtl_wbe),
+    .wvalid_i       (vrf_vtl_wvalid),
+    .wscatter_en_o  (vrf_vtl_wscatter_en),
+    // master ports to VTL (read side)
+    .raddr_o        (vrf_vtl_raddr),
+    .re_o           (vrf_vtl_re),
+    .rdata_i        (vrf_vtl_rdata),
+    .rvalid_i       (vrf_vtl_rvalid),
+    .rgather_en_o   (vrf_vtl_rgather_en)
+`endif
   );
 
   ////////////////
@@ -495,6 +548,7 @@ module spatz import spatz_pkg::*; import rvv_pkg::*; import fpnew_pkg::*; import
     .vfu_rsp_valid_i  (vfu_rsp_buf_valid   ),
     .vfu_rsp_ready_o  (vfu_rsp_ready       ),
     .vfu_rsp_i        (vfu_rsp_buf         ),
+    .vfu_vxsat_i      (vfu_vxsat           ),
     // VLSU
     .vlsu_req_ready_i (vlsu_req_ready      ),
     .vlsu_rsp_valid_i (vlsu_rsp_buf_valid  ),
@@ -505,6 +559,12 @@ module spatz import spatz_pkg::*; import rvv_pkg::*; import fpnew_pkg::*; import
     .vsldu_req_ready_i(vsldu_req_ready ),
     .vsldu_rsp_valid_i(vsldu_rsp_valid ),
     .vsldu_rsp_i      (vsldu_rsp       ),
+`ifdef VENTAGLIO
+    // VTL (Ventaglio): separate admit/retire path
+    .vtl_req_ready_i  (vtl_req_ready   ),
+    .vtl_rsp_valid_i  (vtl_rsp_valid   ),
+    .vtl_rsp_i        (vtl_rsp         ),
+`endif
     // Scoreboard check
     .sb_id_i          (sb_buf_id         ),
     .sb_wrote_result_i(vrf_wvalid        ),
@@ -512,6 +572,13 @@ module spatz import spatz_pkg::*; import rvv_pkg::*; import fpnew_pkg::*; import
     .sb_enable_o      ({vrf_we, vrf_re}  ),
     // Memory fence
     .vlsu_insn_busy_o  (vlsu_insn_busy     )
+`ifdef VENTAGLIO
+    ,
+    .sb_vtl_redirect_read_o  (vrf_vtl_redirect_read ),
+    .sb_vtl_redirect_write_o (vrf_vtl_redirect_write),
+    // Per-vreg "writer in flight" feed to Ventaglio's prefetch trigger.
+    .vreg_write_pending_o    (vreg_write_pending    )
+`endif
   );
 
   /////////
@@ -650,6 +717,10 @@ module spatz import spatz_pkg::*; import rvv_pkg::*; import fpnew_pkg::*; import
   // VFU //
   /////////
 
+`ifdef VENTAGLIO
+  logic vfu_vtl_req_ready;
+`endif
+
   spatz_vfu #(
     .FPUImplementation(FPUImplementation),
     .EnableDca        (EnableDca)
@@ -658,9 +729,12 @@ module spatz import spatz_pkg::*; import rvv_pkg::*; import fpnew_pkg::*; import
     .rst_ni           (rst_ni                                                  ),
     .hart_id_i        (hart_id_i                                               ),
     // Request
-    .spatz_req_i      (spatz_req                                               ),
-    .spatz_req_valid_i(spatz_req_valid                                         ),
-    .spatz_req_ready_o(vfu_req_ready                                           ),
+    .spatz_req_i         (spatz_req                                            ),
+    .spatz_req_valid_i   (spatz_req_valid                                      ),
+    .spatz_req_ready_o   (vfu_req_ready                                        ),
+`ifdef VENTAGLIO
+    .vfu_vtl_req_ready_o (vfu_vtl_req_ready                                    ),
+`endif
     // Response
     .vfu_rsp_valid_o  (vfu_rsp_valid                                           ),
     .vfu_rsp_ready_i  (vfu_rsp_ready                                           ),
@@ -684,7 +758,8 @@ module spatz import spatz_pkg::*; import rvv_pkg::*; import fpnew_pkg::*; import
     .fpu_status_o     (fpu_status_o                                            ),
     // DCA
     .dca_req_i        (dca_req_i                                               ),
-    .dca_rsp_o        (dca_rsp_o                                               )
+    .dca_rsp_o        (dca_rsp_o                                               ),
+    .vxsat_o          (vfu_vxsat                                               )
   );
 
   //////////
@@ -703,6 +778,7 @@ module spatz import spatz_pkg::*; import rvv_pkg::*; import fpnew_pkg::*; import
   ) i_vlsu (
     .clk_i                   (clk_i                                                ),
     .rst_ni                  (rst_ni                                               ),
+    .hart_id_i               (hart_id_i                                            ),
     // Request
     .spatz_req_i             (spatz_req                                            ),
     .spatz_req_valid_i       (spatz_req_valid                                      ),
@@ -710,6 +786,7 @@ module spatz import spatz_pkg::*; import rvv_pkg::*; import fpnew_pkg::*; import
     // Response
     .vlsu_rsp_valid_o        (vlsu_rsp_valid                                       ),
     .vlsu_rsp_o              (vlsu_rsp                                             ),
+    .vlsu_buf_full_i         (vlsu_buf_full                                        ),
     .vlsu_buf_empty_i        (vlsu_buf_empty                                       ),
     // VRF
     .vrf_wvalid_i            ({vrf_vlsu_wvalid, vrf_wvalid[VLSU_VD_WD0]}           ),
@@ -741,6 +818,7 @@ module spatz import spatz_pkg::*; import rvv_pkg::*; import fpnew_pkg::*; import
   ) i_vlsu (
     .clk_i                   (clk_i                                                ),
     .rst_ni                  (rst_ni                                               ),
+    .hart_id_i               (hart_id_i                                            ),
     // Request
     .spatz_req_i             (spatz_req                                            ),
     .spatz_req_valid_i       (spatz_req_valid                                      ),
@@ -772,9 +850,132 @@ module spatz import spatz_pkg::*; import rvv_pkg::*; import fpnew_pkg::*; import
   );
 `endif
 
-  ///////////
-  // VSLDU //
-  ///////////
+  /////////////////
+  // VSLDU + VTL //
+  /////////////////
+  //
+  // With Ventaglio compiled in (`ifdef VENTAGLIO), VSLDU and VTL share the
+  // physical VRF write/read slot (VSLDU_VD_WD / VSLDU_VS2_RD) through a
+  // priority mux (VTL wins). The two units have separate admit/retire
+  // handshakes to the controller (vsldu_* and vtl_*).
+  //
+  // Without Ventaglio, only VSLDU exists; it wires directly to the slot
+  // and the cluster is vanilla Spatz.
+
+`ifdef VENTAGLIO
+  // Per-unit master signals that feed the priority arbiter below.
+  vrf_addr_t mst_vtl_waddr,  mst_vsldu_waddr;
+  vrf_data_t mst_vtl_wdata,  mst_vsldu_wdata;
+  logic      mst_vtl_we,     mst_vsldu_we;
+  vrf_be_t   mst_vtl_wbe,    mst_vsldu_wbe;
+  logic      mst_vtl_wvalid, mst_vsldu_wvalid;
+  spatz_id_t mst_vtl_wid,    mst_vsldu_wid;
+
+  vrf_addr_t mst_vtl_raddr,  mst_vsldu_raddr;
+  logic      mst_vtl_re,     mst_vsldu_re;
+  vrf_data_t mst_vtl_rdata,  mst_vsldu_rdata;
+  logic      mst_vtl_rvalid, mst_vsldu_rvalid;
+  spatz_id_t mst_vtl_rid,    mst_vsldu_rid;
+
+  always_comb begin : proc_arbitrate_vtl_vsldu_write
+    sb_we[VSLDU_VD_WD]     = 1'b0; // default disable
+    vrf_waddr[VSLDU_VD_WD] = '0;
+    vrf_wdata[VSLDU_VD_WD] = '0;
+    vrf_wbe[VSLDU_VD_WD]   = '0;
+    mst_vtl_wvalid         = '0;
+    mst_vsldu_wvalid       = '0;
+    sb_id[SB_VSLDU_VD_WD]  = '0;
+    // VTL issues write requests with priority
+    if (mst_vtl_we) begin
+      vrf_waddr[VSLDU_VD_WD] = mst_vtl_waddr;
+      vrf_wdata[VSLDU_VD_WD] = mst_vtl_wdata;
+      sb_we[VSLDU_VD_WD]     = 1'b1;
+      vrf_wbe[VSLDU_VD_WD]   = mst_vtl_wbe;
+      mst_vtl_wvalid         = vrf_wvalid[VSLDU_VD_WD];
+      sb_id[SB_VSLDU_VD_WD]  = mst_vtl_wid;
+    end else if (mst_vsldu_we) begin
+      vrf_waddr[VSLDU_VD_WD] = mst_vsldu_waddr;
+      vrf_wdata[VSLDU_VD_WD] = mst_vsldu_wdata;
+      sb_we[VSLDU_VD_WD]     = 1'b1;
+      vrf_wbe[VSLDU_VD_WD]   = mst_vsldu_wbe;
+      mst_vsldu_wvalid       = vrf_wvalid[VSLDU_VD_WD];
+      sb_id[SB_VSLDU_VD_WD]  = mst_vsldu_wid;
+    end
+  end
+
+  always_comb begin : proc_arbitrate_vtl_vsldu_read
+    vrf_raddr[VSLDU_VS2_RD] = '0;
+    sb_re[VSLDU_VS2_RD]     = 1'b0;
+    mst_vtl_rdata           = '0;
+    mst_vtl_rvalid          = '0;
+    mst_vsldu_rdata         = '0;
+    mst_vsldu_rvalid        = '0;
+    sb_id[SB_VSLDU_VS2_RD]  = '0;
+    if (mst_vtl_re) begin
+      vrf_raddr[VSLDU_VS2_RD] = mst_vtl_raddr;
+      sb_re[VSLDU_VS2_RD]     = 1'b1;
+      mst_vtl_rdata           = vrf_rdata[VSLDU_VS2_RD];
+      mst_vtl_rvalid          = vrf_rvalid[VSLDU_VS2_RD];
+      sb_id[SB_VSLDU_VS2_RD]  = mst_vtl_rid;
+    end else if (mst_vsldu_re) begin
+      vrf_raddr[VSLDU_VS2_RD] = mst_vsldu_raddr;
+      sb_re[VSLDU_VS2_RD]     = 1'b1;
+      mst_vsldu_rdata         = vrf_rdata[VSLDU_VS2_RD];
+      mst_vsldu_rvalid        = vrf_rvalid[VSLDU_VS2_RD];
+      sb_id[SB_VSLDU_VS2_RD]  = mst_vsldu_rid;
+    end
+  end
+
+  ventaglio #(
+    .NarrowDataWidth  (VRFWordWidth ),
+    .WideDataWidth    (VRFWordWidth * VENTAGLIO_WFACTOR)
+  ) i_vtl (
+    .clk_i            (clk_i             ),
+    .rst_ni           (rst_ni            ),
+    .testmode_i       (testmode_i        ),
+
+    // Request
+    .spatz_req_i          (spatz_req                                      ),
+    .spatz_req_valid_i    (spatz_req_valid                                ),
+    // VTL has its own admit handshake to the controller. Ventaglio drives
+    // vtl_req_ready high when its spill is free to accept the next
+    // use_vtl op (vventclr or vfx); the controller gates vtl_stall on it.
+    .vtl_req_ready_o      (vtl_req_ready                                  ),
+    // req_ready signal from VFU
+    .spatz_vfu_req_ready_i(vfu_vtl_req_ready                              ),
+    // Response — VTL retirement path, distinct from VSLDU.
+    // Only fires for vventclr; vfxmacc/vfxmul retire via vfu_rsp.
+    .vtl_rsp_valid_o  (vtl_rsp_valid                                  ),
+    .vtl_rsp_o        (vtl_rsp                                        ),
+    // from VFU
+    .vfu_rsp_valid_i  (vfu_rsp_valid    ),
+    .vfu_rsp_i        (vfu_rsp          ),
+
+    // slave ports from VRF
+    .waddr_i          (vrf_vtl_waddr     ),
+    .wdata_i          (vrf_vtl_wdata     ),
+    .we_i             (vrf_vtl_we        ),
+    .wbe_i            (vrf_vtl_wbe       ),
+    .wvalid_o         (vrf_vtl_wvalid    ),
+    .wscatter_en_i    (vrf_vtl_wscatter_en),
+
+    .raddr_i          (vrf_vtl_raddr     ),
+    .re_i             (vrf_vtl_re        ),
+    .rdata_o          (vrf_vtl_rdata     ),
+    .rvalid_o         (vrf_vtl_rvalid    ),
+    .rgather_en_i     (vrf_vtl_rgather_en),
+    // master ports to VRF (routed through the arbiter above)
+    .vrf_waddr_o      (mst_vtl_waddr       ),
+    .vrf_wdata_o      (mst_vtl_wdata       ),
+    .vrf_we_o         (mst_vtl_we          ),
+    .vrf_wbe_o        (mst_vtl_wbe         ),
+    .vrf_wvalid_i     (mst_vtl_wvalid      ),
+    .vrf_raddr_o      (mst_vtl_raddr       ),
+    .vrf_re_o         (mst_vtl_re          ),
+    .vrf_rdata_i      (mst_vtl_rdata       ),
+    .vrf_rvalid_i     (mst_vtl_rvalid      ),
+    .vrf_id_o         ({mst_vtl_wid, mst_vtl_rid})
+  );
 
   spatz_vsldu i_vsldu (
     .clk_i            (clk_i                                          ),
@@ -786,7 +987,32 @@ module spatz import spatz_pkg::*; import rvv_pkg::*; import fpnew_pkg::*; import
     // Response
     .vsldu_rsp_valid_o(vsldu_rsp_valid                                ),
     .vsldu_rsp_o      (vsldu_rsp                                      ),
-    // VRF
+    // VRF (master ports; routed through proc_arbitrate_vtl_vsldu_* muxes)
+    .vrf_waddr_o      (mst_vsldu_waddr                                ),
+    .vrf_wdata_o      (mst_vsldu_wdata                                ),
+    .vrf_we_o         (mst_vsldu_we                                   ),
+    .vrf_wbe_o        (mst_vsldu_wbe                                  ),
+    .vrf_wvalid_i     (mst_vsldu_wvalid                               ),
+    .vrf_raddr_o      (mst_vsldu_raddr                                ),
+    .vrf_re_o         (mst_vsldu_re                                   ),
+    .vrf_rdata_i      (mst_vsldu_rdata                                ),
+    .vrf_rvalid_i     (mst_vsldu_rvalid                               ),
+    .vrf_id_o         ({mst_vsldu_wid, mst_vsldu_rid}                 )
+  );
+
+`else // !VENTAGLIO — vanilla Spatz: VSLDU wires directly to its slot.
+
+  spatz_vsldu i_vsldu (
+    .clk_i            (clk_i                                          ),
+    .rst_ni           (rst_ni                                         ),
+    // Request
+    .spatz_req_i      (spatz_req                                      ),
+    .spatz_req_valid_i(spatz_req_valid                                ),
+    .spatz_req_ready_o(vsldu_req_ready                                ),
+    // Response
+    .vsldu_rsp_valid_o(vsldu_rsp_valid                                ),
+    .vsldu_rsp_o      (vsldu_rsp                                      ),
+    // VRF (direct connection to the VSLDU slot)
     .vrf_waddr_o      (vrf_waddr[VSLDU_VD_WD]                         ),
     .vrf_wdata_o      (vrf_wdata[VSLDU_VD_WD]                         ),
     .vrf_we_o         (sb_we[VSLDU_VD_WD]                             ),
@@ -798,6 +1024,7 @@ module spatz import spatz_pkg::*; import rvv_pkg::*; import fpnew_pkg::*; import
     .vrf_rvalid_i     (vrf_rvalid[VSLDU_VS2_RD]                       ),
     .vrf_id_o         ({sb_id[SB_VSLDU_VD_WD], sb_id[SB_VSLDU_VS2_RD]})
   );
+`endif // VENTAGLIO
 
   ////////////////
   // Assertions //
