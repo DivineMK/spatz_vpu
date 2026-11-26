@@ -305,7 +305,7 @@ module spatz_vlsu
   vlen_t [NrMemPorts-1:0] mem_len_bytes;
   vlen_t [NrMemPorts-1:0] mem_len_bytes_reg;
   logic  [NrMemPorts-1:0] mem_contiguous_reg;
-  logic  [NrMemPorts-1:0] mem_port_finished_q;
+  logic  [NrMemPorts-1:0] mem_port_finished_d;
   vlen_t [NrMemPorts-1:0] active_mem_counter;
 
   vlen_t [NrMemPorts-1:0] mem_idx_counter_delta;
@@ -353,7 +353,9 @@ module spatz_vlsu
     assign active_mem_counter[port] = mem_insn_start ? mem_counter_d[port] : mem_counter_q[port];
     assign active_mem_idx_counter[port] =
         mem_insn_start ? mem_idx_counter_d[port] : mem_idx_counter_q[port];
-    assign mem_port_finished_q[port] = mem_spatz_req_valid && (active_mem_counter[port] == mem_counter_max[port]);
+    assign mem_port_finished_d[port] = mem_spatz_req_valid &&
+        ((active_mem_counter[port] + (mem_counter_en[port] ? mem_counter_delta[port] : '0)) ==
+         mem_counter_max[port]);
   end: gen_mem_counters
 
   // Did we finish an instruction?
@@ -459,6 +461,13 @@ module spatz_vlsu
   logic [3:0] commit_seg_nf;
   assign commit_seg_nf = {1'b0, commit_insn_q.nf} + 4'd1;
 
+  logic mem_req_seg_finished;
+  assign mem_req_seg_finished = &mem_port_finished_d && !write_pending &&
+      (mem_insn_pending_q[mem_spatz_req.id] || mem_insn_start);
+      // this gate condition is to wait until new mem_insn has started
+      // &mem_port_finished_d can be true when new mem_spatz_req arrived
+      // but new mem_insn_start is blocked by commit_insn_full
+
   always_comb begin: queue_control
     // Maintain state
     mem_insn_finished_d = mem_insn_finished_q;
@@ -481,7 +490,7 @@ module spatz_vlsu
     if (seg_completed)
       mem_insn_finished_d[mem_spatz_req.id] = 1'b0;
     // Did an instruction finished its requests for the current segment?
-    else if (&mem_port_finished_q & !write_pending & !mem_insn_start) begin
+    else if (mem_req_seg_finished) begin
       mem_insn_finished_d[mem_spatz_req.id] = 1'b1;
 
       // ready when the last segment has been processed
@@ -516,8 +525,7 @@ module spatz_vlsu
   vlen_t [N_FU-1:0]       commit_counter_d_load;
   vlen_t [N_FU-1:0]       commit_counter_q;
   vlen_t [N_FU-1:0]       active_commit_counter;
-  logic  [NrMemPorts-1:0] commit_finished_q;
-  logic  [NrMemPorts-1:0] commit_finished_d;
+  logic  [NrMemPorts-1:0] commit_port_finished_d;
 
   for (genvar fu = 0; fu < N_FU; fu++) begin: gen_vreg_counters
     cc_delta_counter #(
@@ -538,8 +546,10 @@ module spatz_vlsu
     assign commit_counter_d_load[fu] = commit_counter_d[fu] +
         ((commit_insn_start && commit_counter_en[fu]) ? commit_counter_delta[fu] : '0);
     assign active_commit_counter[fu] = commit_insn_start ? commit_counter_d[fu] : commit_counter_q[fu];
-    assign commit_finished_q[fu] = commit_insn_valid && (active_commit_counter[fu] == commit_counter_max[fu]);
-    assign commit_finished_d[fu] = commit_insn_valid && ((active_commit_counter[fu] + commit_counter_delta[fu]) == commit_counter_max[fu]);
+    assign commit_port_finished_d[fu] = commit_insn_valid &&
+        ((active_commit_counter[fu] +
+          (commit_counter_en[fu] ? commit_counter_delta[fu] : '0)) ==
+         commit_counter_max[fu]);
   end: gen_vreg_counters
 
   ////////////////////////
@@ -702,6 +712,10 @@ module spatz_vlsu
   logic commit_last_element;
   logic mem_finished_store;
 
+  logic mem_seg_done;
+  assign mem_seg_done = mem_insn_finished_q[commit_insn_q.id] ||
+      ((mem_spatz_req.id == commit_insn_q.id) && mem_req_seg_finished);
+
   always_comb begin: control_proc
     // Maintain state
     busy_d = busy_q;
@@ -715,7 +729,7 @@ module spatz_vlsu
     seg_completed = 1'b0;
 
     // Finished the execution of the current segment
-    if (commit_insn_valid && &commit_finished_q && mem_insn_finished_q[commit_insn_q.id]) begin
+    if (commit_insn_valid && &commit_port_finished_d && mem_seg_done) begin
       // check if there are further segments to process
       if (commit_is_segmented && seg_cnt_q < (commit_seg_nf[2:0] - 3'd1)) begin
         seg_cnt_d = seg_cnt_q + 3'd1;
@@ -749,9 +763,10 @@ module spatz_vlsu
   // for segmented instructions this only fires on the last segment
   always_comb begin : mem_acc_finished
     if (commit_is_segmented)
-      spatz_mem_finished_o = commit_insn_valid && &commit_finished_q && mem_insn_finished_q[commit_insn_q.id] && (seg_cnt_q == (commit_seg_nf[2:0] - 3'd1));
+      spatz_mem_finished_o = commit_insn_valid && &commit_port_finished_d && mem_seg_done &&
+          (seg_cnt_q == (commit_seg_nf[2:0] - 3'd1));
     else
-      spatz_mem_finished_o = commit_insn_valid && &commit_finished_q && mem_insn_finished_q[commit_insn_q.id];
+      spatz_mem_finished_o = commit_insn_valid && &commit_port_finished_d && mem_seg_done;
   end
 
   assign spatz_mem_str_finished_o = spatz_mem_finished_o && !commit_insn_q.is_load;
@@ -1360,9 +1375,11 @@ module spatz_vlsu
 
     // response is valid only on the last segment commit
     if (commit_is_segmented)
-      vrf_req_d.rsp_valid = commit_insn_valid && &commit_finished_d && mem_insn_finished_d[commit_insn_q.id] && (seg_cnt_q == (commit_seg_nf[2:0] - 3'd1));
+      vrf_req_d.rsp_valid = commit_insn_valid && &commit_port_finished_d &&
+          mem_insn_finished_q[commit_insn_q.id] && (seg_cnt_q == (commit_seg_nf[2:0] - 3'd1));
     else
-      vrf_req_d.rsp_valid = commit_insn_valid && &commit_finished_d && mem_insn_finished_d[commit_insn_q.id];
+      vrf_req_d.rsp_valid = commit_insn_valid && &commit_port_finished_d &&
+          mem_insn_finished_q[commit_insn_q.id];
 
     // Request indexes
     vrf_re_o[1] = (state_q == VLSU_ReadingV0_t)? 1'b1:mem_is_indexed; // for indexed load/store we need to read vs2
