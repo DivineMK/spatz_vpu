@@ -300,6 +300,7 @@ module spatz_vlsu
   logic  [NrMemPorts-1:0] mem_counter_load;
   vlen_t [NrMemPorts-1:0] mem_counter_delta;
   vlen_t [NrMemPorts-1:0] mem_counter_d;
+  vlen_t [NrMemPorts-1:0] mem_counter_d_load;
   vlen_t [NrMemPorts-1:0] mem_counter_q;
   vlen_t [NrMemPorts-1:0] mem_len_bytes;
   vlen_t [NrMemPorts-1:0] mem_len_bytes_reg;
@@ -309,41 +310,49 @@ module spatz_vlsu
 
   vlen_t [NrMemPorts-1:0] mem_idx_counter_delta;
   vlen_t [NrMemPorts-1:0] mem_idx_counter_d;
+  vlen_t [NrMemPorts-1:0] mem_idx_counter_d_load;
   vlen_t [NrMemPorts-1:0] mem_idx_counter_q;
+  vlen_t [NrMemPorts-1:0] active_mem_idx_counter;
 
 
   for (genvar port = 0; port < NrMemPorts; port++) begin: gen_mem_counters
     cc_delta_counter #(
       .Width($bits(vlen_t))
     ) i_delta_counter_mem (
-      .clk_i     (clk_i                  ),
-      .rst_ni    (rst_ni                 ),
-      .clr_i     (1'b0                   ),
-      .en_i      (mem_counter_en[port]   ),
-      .load_i    (mem_counter_load[port] ),
-      .down_i    (1'b0                   ), // We always count up
-      .delta_i   (mem_counter_delta[port]),
-      .d_i       (mem_counter_d[port]    ),
-      .q_o       (mem_counter_q[port]    ),
-      .overflow_o(/* Unused */           )
+      .clk_i     (clk_i                   ),
+      .rst_ni    (rst_ni                  ),
+      .clr_i     (1'b0                    ),
+      .en_i      (mem_counter_en[port]    ),
+      .load_i    (mem_counter_load[port]  ),
+      .down_i    (1'b0                    ), // We always count up
+      .delta_i   (mem_counter_delta[port] ),
+      .d_i       (mem_counter_d_load[port]),
+      .q_o       (mem_counter_q[port]     ),
+      .overflow_o(/* Unused */            )
     );
 
     cc_delta_counter #(
       .Width($bits(vlen_t))
     ) i_delta_counter_mem_idx (
-      .clk_i     (clk_i                      ),
-      .rst_ni    (rst_ni                     ),
-      .clr_i     (1'b0                       ),
-      .en_i      (mem_counter_en[port]       ),
-      .load_i    (mem_counter_load[port]     ),
-      .down_i    (1'b0                       ), // We always count up
-      .delta_i   (mem_idx_counter_delta[port]),
-      .d_i       (mem_idx_counter_d[port]    ),
-      .q_o       (mem_idx_counter_q[port]    ),
-      .overflow_o(/* Unused */               )
+      .clk_i     (clk_i                       ),
+      .rst_ni    (rst_ni                      ),
+      .clr_i     (1'b0                        ),
+      .en_i      (mem_counter_en[port]        ),
+      .load_i    (mem_counter_load[port]      ),
+      .down_i    (1'b0                        ), // We always count up
+      .delta_i   (mem_idx_counter_delta[port] ),
+      .d_i       (mem_idx_counter_d_load[port]),
+      .q_o       (mem_idx_counter_q[port]     ),
+      .overflow_o(/* Unused */                )
     );
 
+    assign mem_counter_d_load[port] = mem_counter_d[port] +
+        ((mem_insn_start && mem_counter_en[port]) ? mem_counter_delta[port] : '0);
+    assign mem_idx_counter_d_load[port] = mem_idx_counter_d[port] +
+        ((mem_insn_start && mem_counter_en[port]) ? mem_idx_counter_delta[port] : '0);
     assign active_mem_counter[port] = mem_insn_start ? mem_counter_d[port] : mem_counter_q[port];
+    assign active_mem_idx_counter[port] =
+        mem_insn_start ? mem_idx_counter_d[port] : mem_idx_counter_q[port];
     assign mem_port_finished_q[port] = mem_spatz_req_valid && (active_mem_counter[port] == mem_counter_max[port]);
   end: gen_mem_counters
 
@@ -504,6 +513,7 @@ module spatz_vlsu
   logic  [N_FU-1:0]       commit_counter_load;
   vlen_t [N_FU-1:0]       commit_counter_delta;
   vlen_t [N_FU-1:0]       commit_counter_d;
+  vlen_t [N_FU-1:0]       commit_counter_d_load;
   vlen_t [N_FU-1:0]       commit_counter_q;
   vlen_t [N_FU-1:0]       active_commit_counter;
   logic  [NrMemPorts-1:0] commit_finished_q;
@@ -513,18 +523,20 @@ module spatz_vlsu
     cc_delta_counter #(
       .Width($bits(vlen_t))
     ) i_delta_counter_vreg (
-      .clk_i     (clk_i                   ),
-      .rst_ni    (rst_ni                  ),
-      .clr_i     (1'b0                    ),
-      .en_i      (commit_counter_en[fu]   ),
-      .load_i    (commit_counter_load[fu] ),
-      .down_i    (1'b0                    ), // We always count up
-      .delta_i   (commit_counter_delta[fu]),
-      .d_i       (commit_counter_d[fu]    ),
-      .q_o       (commit_counter_q[fu]    ),
-      .overflow_o(/* Unused */            )
+      .clk_i     (clk_i                    ),
+      .rst_ni    (rst_ni                   ),
+      .clr_i     (1'b0                     ),
+      .en_i      (commit_counter_en[fu]    ),
+      .load_i    (commit_counter_load[fu]  ),
+      .down_i    (1'b0                     ), // We always count up
+      .delta_i   (commit_counter_delta[fu] ),
+      .d_i       (commit_counter_d_load[fu]),
+      .q_o       (commit_counter_q[fu]     ),
+      .overflow_o(/* Unused */             )
     );
 
+    assign commit_counter_d_load[fu] = commit_counter_d[fu] +
+        ((commit_insn_start && commit_counter_en[fu]) ? commit_counter_delta[fu] : '0);
     assign active_commit_counter[fu] = commit_insn_start ? commit_counter_d[fu] : commit_counter_q[fu];
     assign commit_finished_q[fu] = commit_insn_valid && (active_commit_counter[fu] == commit_counter_max[fu]);
     assign commit_finished_d[fu] = commit_insn_valid && ((active_commit_counter[fu] + commit_counter_delta[fu]) == commit_counter_max[fu]);
@@ -574,10 +586,13 @@ module spatz_vlsu
     assign num_idx_maxew_bytes = 1'b1 << log2_num_idx_maxew_bytes;                     // number of index bytes corresponding to one MAXEW-wide element
 
     assign idx_gbyte = mem_spatz_req.op_mem.is_ordered ?
-                       (mem_idx_counter_q[port] & (num_idx_maxew_bytes - 1)) + ((mem_idx_counter_q[port] >> log2_num_idx_maxew_bytes) << log2_num_idx_maxew_bytes) :
+                       (active_mem_idx_counter[port] & (num_idx_maxew_bytes - 1))
+                       + ((active_mem_idx_counter[port] >> log2_num_idx_maxew_bytes)
+                          << log2_num_idx_maxew_bytes) :
                        (vlen_t'(port) << log2_num_idx_maxew_bytes)
-                       + (mem_idx_counter_q[port] & (num_idx_maxew_bytes - 1))
-                       + (((mem_idx_counter_q[port] >> log2_num_idx_maxew_bytes) << log2_num_idx_maxew_bytes) * NrMemPorts);
+                       + (active_mem_idx_counter[port] & (num_idx_maxew_bytes - 1))
+                       + (((active_mem_idx_counter[port] >> log2_num_idx_maxew_bytes)
+                           << log2_num_idx_maxew_bytes) * NrMemPorts);
 
     // Needed word of the index vector for this port
     assign mem_idx_word[port]    = vreg_elem_t'(idx_gbyte >> $clog2(N_FU*ELENB));
@@ -1052,7 +1067,10 @@ module spatz_vlsu
         commit_counter_d[fu] += ELENB;
       else if (commit_insn_q.vstart[idx_width(N_FU*ELENB)-1:$clog2(ELENB)] == fu)
         commit_counter_d[fu] += commit_insn_q.vstart[$clog2(ELENB)-1:0];
-      commit_operation_valid[fu] = (state_q == VLSU_RunningLoad || state_q == VLSU_RunningStore) && commit_insn_valid && !commit_insn_start && (active_commit_counter[fu] != max_elements) && (catchup[fu] || (!catchup[fu] && ~|catchup));
+      commit_operation_valid[fu] =
+          (state_q == VLSU_RunningLoad || state_q == VLSU_RunningStore) &&
+          commit_insn_valid && (active_commit_counter[fu] != max_elements) &&
+          (catchup[fu] || (!catchup[fu] && ~|catchup));
       commit_operation_last[fu]  = commit_operation_valid[fu] && ((max_elements - active_commit_counter[fu]) <= (commit_is_single_element_operation ? commit_single_element_size : ELENB));
       commit_counter_delta[fu]   = !commit_operation_valid[fu] ? vlen_t'('d0) : commit_is_single_element_operation ? vlen_t'(commit_single_element_size) : commit_operation_last[fu] ? (max_elements - active_commit_counter[fu]) : vlen_t'(ELENB);
       commit_counter_max[fu]     = max_elements;
@@ -1071,7 +1089,7 @@ module spatz_vlsu
       if (mem_spatz_req.op_mem.is_ordered) begin
         if (port == 0) begin
           max_elements = mem_spatz_req.vl;
-          mem_counter_en[port] = spatz_mem_req_ready[port] && spatz_mem_req_valid[port];
+          mem_counter_en[port] = mem_operation_valid[port] && spatz_mem_req_ready[port] && spatz_mem_req_valid[port];
         end else begin
           max_elements = '0;
           mem_counter_en[port] = 1'b0;
@@ -1081,7 +1099,7 @@ module spatz_vlsu
       end else begin
         // Default value
         max_elements = (mem_spatz_req.vl >> $clog2(NrMemPorts*MemDataWidthB)) << $clog2(MemDataWidthB);
-        mem_counter_en[port] = spatz_mem_req_ready[port] && spatz_mem_req_valid[port];
+        mem_counter_en[port] = mem_operation_valid[port] && spatz_mem_req_ready[port] && spatz_mem_req_valid[port];
 
         if (NrMemPorts == 1)
           max_elements = mem_spatz_req.vl;
@@ -1092,7 +1110,8 @@ module spatz_vlsu
             max_elements += mem_spatz_req.vl[$clog2(MemDataWidthB)-1:0];
       end
 
-      mem_operation_valid[port] = mem_spatz_req_valid && !mem_insn_start && (max_elements != active_mem_counter[port]);
+      mem_operation_valid[port] =
+          mem_spatz_req_valid && (max_elements != active_mem_counter[port]);
       mem_operation_last[port]  = mem_operation_valid[port] && ((max_elements - active_mem_counter[port]) <= (mem_is_single_element_operation ? mem_single_element_size : MemDataWidthB));
       // reset mem counter for the next segment
       mem_counter_load[port]    = mem_insn_start || seg_completed;
@@ -1110,13 +1129,13 @@ module spatz_vlsu
         mem_counter_delta[port] = 'd0;
         mem_idx_counter_delta[port] = 'd0;
       end else begin
-        mem_counter_delta[port] = !mem_operation_valid[port] ? 'd0 : mem_is_single_element_operation ? mem_single_element_size : mem_operation_last[port] ? (max_elements - active_mem_counter[port]) : MemDataWidthB;
-        mem_idx_counter_delta[port] = !mem_operation_valid[port] ? 'd0 : mem_idx_single_element_size;
+        mem_counter_delta[port] = mem_is_single_element_operation ? mem_single_element_size : mem_operation_last[port] ? (max_elements - active_mem_counter[port]) : MemDataWidthB;
+        mem_idx_counter_delta[port] = mem_idx_single_element_size;
       end
 
       mem_counter_max[port] = max_elements;
 
-      beat_index  = mem_counter_q[port] >> $clog2(MemDataWidthB);
+      beat_index  = active_mem_counter[port] >> $clog2(MemDataWidthB);
       if (mem_is_single_element_operation)
         mem_len_bytes[port] = mem_single_element_size;
       else
@@ -1136,7 +1155,8 @@ module spatz_vlsu
       // This signal is used to decide if we need to fetch next index or not
 
       max_idx_elements = (max_elements >> mem_spatz_req.vtype.vsew) << mem_spatz_req.op_mem.ew;
-      mem_idx_vrf_fetch_pending[port] = mem_spatz_req_valid && !mem_insn_start && (max_idx_elements != mem_idx_counter_q[port]);
+      mem_idx_vrf_fetch_pending[port] =
+          mem_spatz_req_valid && (max_idx_elements != active_mem_idx_counter[port]);
       mem_idx_counter_d[port]     = mem_counter_d[port];
     end
   end
