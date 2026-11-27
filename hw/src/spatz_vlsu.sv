@@ -314,6 +314,10 @@ module spatz_vlsu
   vlen_t [NrMemPorts-1:0] mem_idx_counter_q;
   vlen_t [NrMemPorts-1:0] active_mem_idx_counter;
 
+  // Has the current head of i_operation_queue executed mem_insn_start?
+  logic mem_insn_started_q, mem_insn_started_d;
+  logic mem_insn_active;
+  `FF(mem_insn_started_q, mem_insn_started_d, 1'b0)
 
   for (genvar port = 0; port < NrMemPorts; port++) begin: gen_mem_counters
     cc_delta_counter #(
@@ -353,7 +357,7 @@ module spatz_vlsu
     assign active_mem_counter[port] = mem_insn_start ? mem_counter_d[port] : mem_counter_q[port];
     assign active_mem_idx_counter[port] =
         mem_insn_start ? mem_idx_counter_d[port] : mem_idx_counter_q[port];
-    assign mem_port_finished_d[port] = mem_spatz_req_valid &&
+    assign mem_port_finished_d[port] = mem_insn_active &&
         ((active_mem_counter[port] + (mem_counter_en[port] ? mem_counter_delta[port] : '0)) ==
          mem_counter_max[port]);
   end: gen_mem_counters
@@ -462,16 +466,16 @@ module spatz_vlsu
   assign commit_seg_nf = {1'b0, commit_insn_q.nf} + 4'd1;
 
   logic mem_req_seg_finished;
-  assign mem_req_seg_finished = &mem_port_finished_d && !write_pending &&
-      (mem_insn_pending_q[mem_spatz_req.id] || mem_insn_start);
-      // this gate condition is to wait until new mem_insn has started
-      // &mem_port_finished_d can be true when new mem_spatz_req arrived
-      // but new mem_insn_start is blocked by commit_insn_full
+  // Stalled mem op before mem_insn_start (commit_insn_full, or an ID reused by a
+  // vl=0 op) must neither issue nor retire using the counter of previous op
+  assign mem_insn_active      = mem_spatz_req_valid && (mem_insn_started_q || mem_insn_start);
+  assign mem_req_seg_finished = &mem_port_finished_d && !write_pending && mem_insn_active;
 
   always_comb begin: queue_control
     // Maintain state
     mem_insn_finished_d = mem_insn_finished_q;
     mem_insn_pending_d  = mem_insn_pending_q;
+    mem_insn_started_d  = mem_insn_started_q;
 
     // Do not ack anything
     mem_spatz_req_ready = 1'b0;
@@ -482,6 +486,7 @@ module spatz_vlsu
     // Did we start a new instruction?
     if (mem_insn_start) begin
       mem_insn_pending_d[mem_spatz_req.id] = 1'b1;
+      mem_insn_started_d                   = 1'b1;
       commit_insn_push                     = 1'b1;
     end
 
@@ -499,6 +504,11 @@ module spatz_vlsu
       else
         mem_spatz_req_ready = 1'b0;
     end
+
+    // Clear when op queue pop
+    // Need priority over mem_insn_start to immediately pop vl=0 ops
+    if (mem_spatz_req_ready)
+      mem_insn_started_d = 1'b0;
 
     // Did we acknowledge the end of an instruction?
     if (vlsu_rsp_valid_o) begin
@@ -1126,7 +1136,7 @@ module spatz_vlsu
       end
 
       mem_operation_valid[port] =
-          mem_spatz_req_valid && (max_elements != active_mem_counter[port]);
+          mem_insn_active && (max_elements != active_mem_counter[port]);
       mem_operation_last[port]  = mem_operation_valid[port] && ((max_elements - active_mem_counter[port]) <= (mem_is_single_element_operation ? mem_single_element_size : MemDataWidthB));
       // reset mem counter for the next segment
       mem_counter_load[port]    = mem_insn_start || seg_completed;
@@ -1171,7 +1181,7 @@ module spatz_vlsu
 
       max_idx_elements = (max_elements >> mem_spatz_req.vtype.vsew) << mem_spatz_req.op_mem.ew;
       mem_idx_vrf_fetch_pending[port] =
-          mem_spatz_req_valid && (max_idx_elements != active_mem_idx_counter[port]);
+          mem_insn_active && (max_idx_elements != active_mem_idx_counter[port]);
       mem_idx_counter_d[port]     = mem_counter_d[port];
     end
   end
