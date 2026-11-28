@@ -514,8 +514,10 @@ module spatz_vlsu
     if (vlsu_rsp_valid_o) begin
       mem_insn_finished_d[vlsu_rsp_o.id] = 1'b0;
       mem_insn_pending_d[vlsu_rsp_o.id]  = 1'b0;
-    end else if (vlsu_finished_req && !commit_insn_q.is_load && commit_insn_q.vl == '0) begin
-      // Clear pending ID in VLSU without responding to the Controller
+    end
+    // A vl0 op has no data and no controller entry: retire it locally.
+    // Independent of the response channel, which may be serving another ID.
+    if (vlsu_finished_req && commit_insn_q.vl == '0) begin
       mem_insn_finished_d[commit_insn_q.id] = 1'b0;
       mem_insn_pending_d[commit_insn_q.id]  = 1'b0;
     end
@@ -934,7 +936,8 @@ module spatz_vlsu
 
   // Ack when the vector store finishes, or when the load's coalesced write commits to the VRF
   assign vlsu_rsp_o       = coalesce_q.rsp_valid && coalesce_commit ? coalesce_q.rsp : '{id: commit_insn_q.id, default: '0};
-  assign vlsu_rsp_valid_o = coalesce_q.rsp_valid && coalesce_commit ? vrf_wvalid_i : vlsu_finished_req && ( (commit_insn_q.is_load && commit_insn_q.vl == '0) || (!commit_insn_q.is_load && commit_insn_q.vl != '0) );
+  assign vlsu_rsp_valid_o = coalesce_q.rsp_valid && coalesce_commit ? vrf_wvalid_i :
+      vlsu_finished_req && !commit_insn_q.is_load && commit_insn_q.vl != '0;
 
   always_comb begin : coalesce_proc
     coalesce_d       = coalesce_q;
@@ -1231,7 +1234,8 @@ module spatz_vlsu
 
     unique case (state_q)
       VLSU_RunningLoad: begin
-        if(commit_insn_valid && !commit_insn_q.vm && !v0_t_read_done)
+        if(commit_insn_valid && !commit_insn_q.vm && !v0_t_read_done &&
+           commit_insn_q.vl != '0)
           state_d = VLSU_ReadingV0_t;
         if (commit_insn_valid && !commit_insn_q.is_load)
           if (&rob_empty)
@@ -1247,7 +1251,8 @@ module spatz_vlsu
         else state_d = state_q;
 
       VLSU_RunningStore: begin
-        if(commit_insn_valid && !commit_insn_q.vm && !v0_t_read_done)
+        if(commit_insn_valid && !commit_insn_q.vm && !v0_t_read_done &&
+           commit_insn_q.vl != '0)
           state_d = VLSU_ReadingV0_t;
         if (commit_insn_valid && commit_insn_q.is_load)
           if (&rob_empty)
