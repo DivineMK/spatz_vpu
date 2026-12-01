@@ -108,9 +108,10 @@ module spatz_mem_if #(
 
   logic axi_request_accept, axi_response_accept;
   logic read_rsp_mask_valid;
-  // a write burst owns the AXI channels
-  // NOTE: currently required because VLSU have shared read and write channel
+  // write_busy includes pending AXI B responses (for FENCE and R/W ordering)
+  // write_w_busy includes only the active W stream
   logic write_busy;
+  logic write_w_busy;
   logic realign_busy;
 
   // counter for checking tcdm_path_busy
@@ -279,23 +280,26 @@ module spatz_mem_if #(
       .len_beats_i(spatz_wide_len_beats),
       .tcdm_read_rsp_ready_i(spatz_wide_rsp_ready),
       .write_busy_o(write_busy),
+      .write_w_busy_o(write_w_busy),
       .axi_req_o (axi_req_o),
       .axi_rsp_i (axi_rsp_i)
   );
 
 
-  assign axi_path_busy = fifo_valid_o || write_busy || realign_busy;
+  assign axi_data_busy = fifo_valid_o || write_w_busy || realign_busy ||
+                         read_rsp_mask_valid;
+  assign axi_path_busy = axi_data_busy || write_busy;
   assign vlsu_port_busy_o = any_valid || tcdm_path_busy || axi_path_busy;
 
   assign axi_group_ready = fifo_ready_o && !tcdm_path_busy;
   // Route to TCDM or AXI
   for (genvar p = 0; p < NrPorts; p++) begin : gen_queue_ready
     assign spatz_req_ready_o[p] = spatz_is_tcdm ?
-        (tcdm_rsp_i[p].q_ready && !axi_path_busy) : axi_group_ready;
+        (tcdm_rsp_i[p].q_ready && !axi_data_busy) : axi_group_ready;
   end
   for (genvar p = 0; p < NrPorts; p++) begin : gen_req_steer
     assign tcdm_req_o[p].q_valid =
-        spatz_req_valid_i[p] && spatz_is_tcdm && !axi_path_busy;
+        spatz_req_valid_i[p] && spatz_is_tcdm && !axi_data_busy;
     assign tcdm_req_o[p].q.addr  = spatz_req_chan_i[p].addr[TcdmAddrWidth-1:0];
     assign tcdm_req_o[p].q.write = spatz_req_chan_i[p].write;
     assign tcdm_req_o[p].q.amo   = spatz_req_chan_i[p].amo;
