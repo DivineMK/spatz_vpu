@@ -488,6 +488,16 @@ module spatz_vlsu
   `FF(rolling_id_rd_ptr_q, rolling_id_rd_ptr_d, 2'd0)
   `FF(rolling_id_is_store_q, rolling_id_is_store_d, 4'b0)
 
+  // Store VRF lookahead: lets commit_insn_q advance 1 instruction ahead of
+  // mem_spatz_req on a store's final VRF read so the next store can get beat 0
+  // into the ROB while last beat of prev store goes to spatz_mem_req
+  logic store_lookahead_active_d, store_lookahead_active_q;
+  logic store_lookahead_insn;
+  logic store_lookahead_en;
+  logic store_lookahead_mem_done;
+  logic store_vrf_read_en;
+  `FF(store_lookahead_active_q, store_lookahead_active_d, 1'b0)
+
   logic mem_req_seg_finished;
   // Stalled mem op before mem_insn_start (an ID reused by a vl=0 op) must
   // neither issue nor retire using the counter of previous op
@@ -524,8 +534,12 @@ module spatz_vlsu
     else if (mem_req_seg_finished) begin
       mem_insn_finished_d[mem_spatz_req.id] = 1'b1;
 
-      // ready when the last segment has been processed
-      if (!mem_is_segmented || seg_cnt_q == mem_seg_nf[2:0] - 3'd1)
+      // Ready on the last segment. Hold stores until
+      // str_finish_en fires on the same cycle
+      if ((!mem_is_segmented || seg_cnt_q == mem_seg_nf[2:0] - 3'd1) &&
+          (mem_spatz_req.op_mem.is_load ||
+           store_lookahead_active_q ||
+           (vlsu_finished_req && (commit_insn_q.id == mem_spatz_req.id))))
         mem_spatz_req_ready = 1'b1;
       else
         mem_spatz_req_ready = 1'b0;
@@ -767,7 +781,7 @@ module spatz_vlsu
     seg_completed = 1'b0;
 
     // Finished the execution of the current segment
-    if (commit_insn_valid && &commit_port_finished_d && mem_seg_done) begin
+    if (!store_lookahead_active_q && commit_insn_valid && &commit_port_finished_d && mem_seg_done) begin
       // check if there are further segments to process
       if (commit_is_segmented && seg_cnt_q < (commit_seg_nf[2:0] - 3'd1)) begin
         seg_cnt_d = seg_cnt_q + 3'd1;
@@ -782,10 +796,13 @@ module spatz_vlsu
         // reset counter for next instruction
         seg_cnt_d = 3'd0;
       end
-    end
-    // Do we have a new instruction?
-    else if (commit_insn_valid && !busy_d)
+    end else if (store_lookahead_en) begin
+      // Advance commit_insn_q early; vlsu_rsp/str_finish instead use store_lookahead_mem_done
+      commit_insn_pop = 1'b1;
+      busy_d = 1'b0;
+    end else if (commit_insn_valid && !busy_d) begin
       busy_d = 1'b1;
+    end
   end: control_proc
 
   // Is the VRF operation valid and are we at the last one?
@@ -832,7 +849,8 @@ module spatz_vlsu
   end
 
   assign str_finish_en     =  (vlsu_finished_req && !commit_insn_q.is_load &&
-                              (commit_insn_q.vl != '0));
+                              (commit_insn_q.vl != '0)) ||
+                              store_lookahead_mem_done;
   // Signal when we are finished with with accessing the memory (necessary
   // for the case with more than one memory port)
   // for segmented instructions this only fires on the last segment
@@ -895,6 +913,28 @@ module spatz_vlsu
   logic [3:0] commit_single_element_size;
   assign commit_single_element_size = 1'b1 << commit_insn_q.vsew;
 
+  // Only do store lookahead for unit-stride unmasked stores
+  assign store_lookahead_insn = !commit_insn_q.is_load && commit_insn_q.vm &&
+                                !commit_is_single_element_operation;
+  // The lookahead should only be enabled when mem_seg_done is not yet asserted
+  // i.e. the last beat of the store has not yet been pushed to memory
+  // The case when mem_seg_done |-> &commit_port_finished_d is when two vl=1
+  // vse happens together
+  assign store_lookahead_en   = store_lookahead_insn &&
+                                !store_lookahead_active_q &&
+                                &commit_port_finished_d && !mem_seg_done;
+  // Retires the op once mem_spatz_req pushes that last beat
+  assign store_lookahead_mem_done = store_lookahead_active_q && mem_req_seg_finished;
+
+  always_comb begin : proc_store_lookahead
+    store_lookahead_active_d = store_lookahead_active_q;
+    if (store_lookahead_mem_done) begin
+      store_lookahead_active_d = 1'b0;
+    end else if (store_lookahead_en) begin
+      store_lookahead_active_d = 1'b1;
+    end
+  end
+
   always_comb begin
     split_phase_d = split_phase_q;
     for (int port = 0; port < NrMemPorts; port++) begin
@@ -935,7 +975,7 @@ module spatz_vlsu
       .push_i    (spatz_mem_req_valid_d[port] && spatz_mem_req_ready[port] && mem_is_load && !split_phase_q[port]),
       .data_i    (mem_req_addr_offset[port]                                                                    ),
       .data_o    (vreg_addr_offset[port]                                                                       ),
-      .pop_i     (rob_pop[port] && commit_insn_q.is_load                                                       ),
+      .pop_i     (rob_pop[port] && commit_insn_q.is_load && !store_lookahead_active_q),
       .usage_o   (/* Unused */                                                                                 )
     );
   end: gen_offset_queue
@@ -1006,9 +1046,11 @@ module spatz_vlsu
   assign vrf_req_ready_q = !coalesce_valid_q || !coalesce_commit || vrf_wvalid_i;
 
   // Ack when the vector store finishes, or when the load's coalesced write commits to the VRF
-  assign vlsu_rsp_o       = coalesce_q.rsp_valid && coalesce_commit ? coalesce_q.rsp : '{id: commit_insn_q.id, default: '0};
+  assign vlsu_rsp_o       = coalesce_q.rsp_valid && coalesce_commit ? coalesce_q.rsp :
+      '{id: (store_lookahead_mem_done ? mem_spatz_req.id : commit_insn_q.id), default: '0};
   assign vlsu_rsp_valid_o = coalesce_q.rsp_valid && coalesce_commit ? vrf_wvalid_i :
-      vlsu_finished_req && !commit_insn_q.is_load && commit_insn_q.vl != '0;
+      (store_lookahead_mem_done ||
+       (vlsu_finished_req && !commit_insn_q.is_load && commit_insn_q.vl != '0));
 
   always_comb begin : coalesce_proc
     coalesce_d       = coalesce_q;
@@ -1347,10 +1389,10 @@ module spatz_vlsu
         else state_d = state_q;
 
       VLSU_RunningStore: begin
-        if(commit_insn_valid && !commit_insn_q.vm && !v0_t_read_done &&
-           commit_insn_q.vl != '0)
+        if (!store_lookahead_active_q && commit_insn_valid && !commit_insn_q.vm &&
+            !v0_t_read_done && commit_insn_q.vl != '0)
           state_d = VLSU_ReadingV0_t;
-        if (commit_insn_valid && commit_insn_q.is_load)
+        if (!store_lookahead_active_q && commit_insn_valid && commit_insn_q.is_load)
           if (&rob_empty)
             if (!write_pending)
               state_d = VLSU_RunningLoad;
@@ -1388,7 +1430,8 @@ module spatz_vlsu
         mem_pending_d[port]++;
 
       // Response used
-      if (commit_insn_q.is_load && rob_rvalid[port] && rob_pop[port])
+      if (!store_lookahead_active_q && commit_insn_q.is_load &&
+          rob_rvalid[port] && rob_pop[port])
         mem_pending_d[port]--;
     end
   end
@@ -1458,6 +1501,12 @@ module spatz_vlsu
     end
   end
 
+  // While store_lookahead_active_q is set, commit_insn_q holds the next op; only let
+  // it prefetch VRF data into the ROB if it is also a unit-stride unmaksed contiguous store.
+  assign store_vrf_read_en =
+      (state_q == VLSU_RunningStore) && !(|rob_full) && |commit_operation_valid &&
+      (!store_lookahead_active_q || store_lookahead_insn);
+
   // verilator lint_off LATCH
   always_comb begin
     load_wbe = '0;
@@ -1507,7 +1556,8 @@ module spatz_vlsu
     if (mem_spatz_req_ready)
       vs2_elem_id_d = '0;
 
-    if (commit_insn_valid && commit_insn_q.is_load) begin
+    // Keep the store path active while the previous store drains its last ROB beat
+    if (!store_lookahead_active_q && commit_insn_valid && commit_insn_q.is_load) begin
       // If we have a valid element in the buffer, put it back to the register file
       if (state_q == VLSU_RunningLoad && |commit_operation_valid) begin
         // Enable write back to the VRF if we have a valid element in all buffers that still have to write something back.
@@ -1644,7 +1694,7 @@ module spatz_vlsu
         vm_strb[port] = vm_wbe_store[port];
 
         // Read element from buffer and execute memory request
-        if (state_q == VLSU_RunningStore && !(|rob_full) && |commit_operation_valid) begin
+        if (store_vrf_read_en) begin
           vrf_re_o[0] = 1'b1;
 
           if (commit_insn_q.is_ordered && port == 0) begin
@@ -1813,7 +1863,7 @@ module spatz_vlsu
           end
         end else begin
           // Clear empty buffer id requests
-          if (!rob_empty[port])
+          if (!rob_empty[port] && !store_lookahead_active_q)
             rob_pop[port] = 1'b1;
         end
       end
