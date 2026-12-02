@@ -93,7 +93,14 @@ module spatz_vlsu
   logic       mem_spatz_req_valid;
   logic       mem_spatz_req_ready;
 
-  logic spatz_req_ready;
+  logic spatz_req_valid, spatz_req_ready;
+  logic commit_insn_full;
+  logic commit_insn_push;
+
+  assign spatz_req_valid   = spatz_req_valid_i && (spatz_req_i.ex_unit == LSU) &&
+                             !commit_insn_full;
+  assign commit_insn_push  = spatz_req_valid && spatz_req_ready;
+  assign spatz_req_ready_o = spatz_req_ready && !commit_insn_full;
 
   cc_spill_register #(
     .data_t(spatz_req_t)
@@ -102,7 +109,7 @@ module spatz_vlsu
     .rst_ni (rst_ni                                         ),
     .clr_i  (1'b0),
     .data_i (spatz_req_d                                    ),
-    .valid_i(spatz_req_valid_i && spatz_req_i.ex_unit == LSU),
+    .valid_i(spatz_req_valid                                ),
     .ready_o(spatz_req_ready                                ),
     .data_o (mem_spatz_req                                  ),
     .valid_o(mem_spatz_req_valid                            ),
@@ -417,16 +424,15 @@ module spatz_vlsu
   } commit_metadata_t;
 
   commit_metadata_t commit_insn_d;
-  logic             commit_insn_push;
   commit_metadata_t commit_insn_q;
   logic             commit_insn_pop;
-  logic             commit_insn_empty, commit_insn_full;
+  logic             commit_insn_empty;
   logic             commit_insn_valid;
 
   cc_fifo #(
     .Depth       (NrParallelInstructions),
-    .FallThrough(1'b1                  ),
-    .data_t       (commit_metadata_t     )
+    .FallThrough (1'b0                  ),
+    .data_t      (commit_metadata_t     )
   ) i_fifo_commit_insn (
     .clk_i     (clk_i            ),
     .rst_ni    (rst_ni           ),
@@ -443,25 +449,23 @@ module spatz_vlsu
 
   assign commit_insn_valid = !commit_insn_empty;
   assign commit_insn_d     = '{
-      id             : mem_spatz_req.id,
-      vd             : mem_spatz_req.vd,
-      vsew           : mem_spatz_req.vtype.vsew,
-      vlmul          : mem_spatz_req.vtype.vlmul,
-      vl             : mem_spatz_req.vl,
-      vstart         : mem_spatz_req.vstart,
-      rs1            : mem_spatz_req.rs1[2:0],
-      vm             : mem_spatz_req.op_mem.vm,
-      is_load        : mem_spatz_req.op_mem.is_load,
-      is_ordered     : mem_spatz_req.op_mem.is_ordered,
-      is_strided     : mem_is_strided,
-      is_indexed     : mem_is_indexed,
-      is_unit_strided: mem_is_unit_strided,
-      op             : mem_spatz_req.op,
-      is_segmented   : mem_is_segmented,
-      nf             : mem_spatz_req.nf
+      id             : spatz_req_d.id,
+      vd             : spatz_req_d.vd,
+      vsew           : spatz_req_d.vtype.vsew,
+      vlmul          : spatz_req_d.vtype.vlmul,
+      vl             : spatz_req_d.vl,
+      vstart         : spatz_req_d.vstart,
+      rs1            : spatz_req_d.rs1[2:0],
+      vm             : spatz_req_d.op_mem.vm,
+      is_load        : spatz_req_d.op_mem.is_load,
+      is_ordered     : spatz_req_d.op_mem.is_ordered,
+      is_strided     : (spatz_req_d.op == VLSE) || (spatz_req_d.op == VSSE),
+      is_indexed     : (spatz_req_d.op == VLXE) || (spatz_req_d.op == VSXE),
+      is_unit_strided: (spatz_req_d.op == VLE) || (spatz_req_d.op == VSE),
+      op             : spatz_req_d.op,
+      is_segmented   : (spatz_req_d.nf != '0),
+      nf             : spatz_req_d.nf
   };
-
-  assign spatz_req_ready_o = spatz_req_ready & !commit_insn_full;
 
   // Commit side segment signals
   logic commit_is_segmented;
@@ -500,14 +504,10 @@ module spatz_vlsu
     // Do not ack anything
     mem_spatz_req_ready = 1'b0;
 
-    // Do not push anything to the metadata queue
-    commit_insn_push = 1'b0;
-
     // Did we start a new instruction?
     if (mem_insn_start) begin
       mem_insn_pending_d[mem_spatz_req.id] = 1'b1;
       mem_insn_started_d                   = 1'b1;
-      commit_insn_push                     = 1'b1;
     end
 
     // first beat has been issued
@@ -553,7 +553,7 @@ module spatz_vlsu
   end
 
   // Signal when a new instruction starts in the memory stage
-  assign mem_insn_start = mem_spatz_req_valid && !mem_insn_pending_q[mem_spatz_req.id] && !commit_insn_full;
+  assign mem_insn_start = mem_spatz_req_valid && !mem_insn_pending_q[mem_spatz_req.id];
 
   // For each FU that we have, count how many elements we have already loaded/stored.
   // Multiple counters are necessary for the case where not every single FU will
@@ -750,10 +750,6 @@ module spatz_vlsu
   logic           [NrMemPorts-1:0] spatz_mem_req_valid_q, spatz_mem_req_valid_d;
   logic           [NrMemPorts-1:0] spatz_mem_req_ready;
 
-  // Commit-pop terms; assigned after the VRF write register, which they read.
-  logic commit_last_element;
-  logic mem_finished_store;
-
   logic mem_seg_done;
   assign mem_seg_done = mem_insn_finished_q[commit_insn_q.id] ||
       ((mem_spatz_req.id == commit_insn_q.id) && mem_req_seg_finished);
@@ -886,6 +882,15 @@ module spatz_vlsu
   vlen_t mem_idx_vl;
   assign mem_idx_vl = (mem_spatz_req.vl >> mem_spatz_req.vtype.vsew) << mem_spatz_req.op_mem.ew;
 
+  // Is the memory address unaligned (not ELEN-byte aligned)?
+  logic commit_is_addr_unaligned;
+  assign commit_is_addr_unaligned = commit_insn_q.rs1[int'(MAXEW)-1:0] != '0;
+
+  // Do we have to access every single element on its own?
+  logic commit_is_single_element_operation;
+  assign commit_is_single_element_operation =
+      commit_is_addr_unaligned || !commit_insn_q.is_unit_strided ||
+      (commit_insn_q.vstart != '0);
   // Size of an element in the VRF
   logic [3:0] commit_single_element_size;
   assign commit_single_element_size = 1'b1 << commit_insn_q.vsew;
@@ -1441,12 +1446,14 @@ module spatz_vlsu
   always_comb begin
     for (int port = 0; port < NrMemPorts; port++) begin
       // Calculate the start of the 8-byte word this port is currently processing.
-      if (commit_insn_q.is_ordered && port == 0) begin
-        // For ordered operations, extract the mask chunk corresponding to Port 0's current element position
-        vm_wbe_store[port] = commit_insn_q.vm ? {ELENB{1'b1}} : vm_masking[((active_mem_counter[0] >> $clog2(ELENB)) << $clog2(ELENB)) +: ELENB];
+      if (mem_spatz_req.op_mem.is_ordered && port == 0) begin
+        // For ordered operations, extract the mask chunk for Port 0's current element position
+        vm_wbe_store[port] = mem_spatz_req.op_mem.vm ? {ELENB{1'b1}} :
+            vm_masking[((active_mem_counter[0] >> $clog2(ELENB)) << $clog2(ELENB)) +: ELENB];
       end else begin
         // Default Spatz parallel mask extraction
-        vm_wbe_store[port] = commit_insn_q.vm ? {ELENB{1'b1}} : vm_masking[mem_slice_base[port] + port*ELENB +: ELENB];
+        vm_wbe_store[port] = mem_spatz_req.op_mem.vm ? {ELENB{1'b1}} :
+            vm_masking[mem_slice_base[port] + port*ELENB +: ELENB];
       end
     end
   end
@@ -1774,7 +1781,10 @@ module spatz_vlsu
 
           // Create byte enable signal for memory request
           if (mem_is_single_element_operation) begin
-            automatic logic [$clog2(ELENB)-1:0] shift = (!mem_is_unit_strided) ? mem_req_addr_offset[port] : active_mem_counter[port][$clog2(ELENB)-1:0] + commit_insn_q.rs1[int'(MAXEW)-1:0];
+            automatic logic [$clog2(ELENB)-1:0] shift =
+                (!mem_is_unit_strided) ? mem_req_addr_offset[port] :
+                (active_mem_counter[port][$clog2(ELENB)-1:0] +
+                 mem_spatz_req.rs1[int'(MAXEW)-1:0]);
             automatic logic [MemDataWidthB-1:0] mask  = '1;
             case (mem_spatz_req.vtype.vsew)
               EW_8 : mask   = 1;
@@ -1797,7 +1807,9 @@ module spatz_vlsu
             for (int unsigned k = 0; k < ELENB; k++) begin
               store_strb[port][k] = k < mem_counter_delta[port];
             end
-            mem_req_strb[port] = store_strb[port] & (commit_insn_q.vm ? {ELENB{1'b1}} : vm_masking[mem_slice_base[port] + port*ELENB +: ELENB]);
+            mem_req_strb[port] = store_strb[port] &
+                (mem_spatz_req.op_mem.vm ? {ELENB{1'b1}} :
+                 vm_masking[mem_slice_base[port] + port*ELENB +: ELENB]);
           end
         end else begin
           // Clear empty buffer id requests
