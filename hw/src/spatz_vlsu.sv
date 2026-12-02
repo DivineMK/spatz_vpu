@@ -305,6 +305,7 @@ module spatz_vlsu
   vlen_t [NrMemPorts-1:0] mem_len_bytes;
   vlen_t [NrMemPorts-1:0] mem_len_bytes_reg;
   logic  [NrMemPorts-1:0] mem_contiguous_reg;
+  logic  [NrMemPorts-1:0][1:0] mem_rolling_id_reg;
   logic  [NrMemPorts-1:0] mem_port_finished_d;
   vlen_t [NrMemPorts-1:0] active_mem_counter;
 
@@ -318,6 +319,11 @@ module spatz_vlsu
   logic mem_insn_started_q, mem_insn_started_d;
   logic mem_insn_active;
   `FF(mem_insn_started_q, mem_insn_started_d, 1'b0)
+
+  // First beat of the current request or segment
+  // this is used to make sure all ports start first beat in lockstep
+  logic mem_beat0_q, mem_beat0_d;
+  `FF(mem_beat0_q, mem_beat0_d, 1'b1)
 
   for (genvar port = 0; port < NrMemPorts; port++) begin: gen_mem_counters
     cc_delta_counter #(
@@ -465,17 +471,31 @@ module spatz_vlsu
   logic [3:0] commit_seg_nf;
   assign commit_seg_nf = {1'b0, commit_insn_q.nf} + 4'd1;
 
+  // spatz_mem_req rolling_id
+  logic [NrMemPorts-1:0]      rolling_id_accept, spatz_mem_req_accept;
+  logic [NrMemPorts-1:0]      rolling_id_rd_pending;
+  logic [1:0]                 rolling_id_wr_ptr_d, rolling_id_wr_ptr_q;
+  logic [1:0]                 rolling_id_rd_ptr_d, rolling_id_rd_ptr_q;
+  logic [3:0]                 rolling_id_is_store_d, rolling_id_is_store_q;
+  logic                       rolling_id_wr_en, rolling_id_rd_en, rolling_id_full;
+  logic                       lockstep_en, lockstep_can_push, stall_until_spatz_mem_req_empty;
+
+  `FF(rolling_id_wr_ptr_q, rolling_id_wr_ptr_d, 2'd0)
+  `FF(rolling_id_rd_ptr_q, rolling_id_rd_ptr_d, 2'd0)
+  `FF(rolling_id_is_store_q, rolling_id_is_store_d, 4'b0)
+
   logic mem_req_seg_finished;
-  // Stalled mem op before mem_insn_start (commit_insn_full, or an ID reused by a
-  // vl=0 op) must neither issue nor retire using the counter of previous op
+  // Stalled mem op before mem_insn_start (an ID reused by a vl=0 op) must
+  // neither issue nor retire using the counter of previous op
   assign mem_insn_active      = mem_spatz_req_valid && (mem_insn_started_q || mem_insn_start);
-  assign mem_req_seg_finished = &mem_port_finished_d && !write_pending && mem_insn_active;
+  assign mem_req_seg_finished = &mem_port_finished_d && mem_insn_active;
 
   always_comb begin: queue_control
     // Maintain state
     mem_insn_finished_d = mem_insn_finished_q;
     mem_insn_pending_d  = mem_insn_pending_q;
     mem_insn_started_d  = mem_insn_started_q;
+    mem_beat0_d         = mem_beat0_q;
 
     // Do not ack anything
     mem_spatz_req_ready = 1'b0;
@@ -490,10 +510,16 @@ module spatz_vlsu
       commit_insn_push                     = 1'b1;
     end
 
+    // first beat has been issued
+    if (|mem_counter_en)
+      mem_beat0_d = 1'b0;
+
     // when advancing to the next field mem_insn_finished should be cleared
     // seg_completed is active when both mem and VRF processed current segment and there are further segments
-    if (seg_completed)
+    if (seg_completed) begin
       mem_insn_finished_d[mem_spatz_req.id] = 1'b0;
+      mem_beat0_d                           = 1'b1;
+    end
     // Did an instruction finished its requests for the current segment?
     else if (mem_req_seg_finished) begin
       mem_insn_finished_d[mem_spatz_req.id] = 1'b1;
@@ -507,8 +533,10 @@ module spatz_vlsu
 
     // Clear when op queue pop
     // Need priority over mem_insn_start to immediately pop vl=0 ops
-    if (mem_spatz_req_ready)
+    if (mem_spatz_req_ready) begin
       mem_insn_started_d = 1'b0;
+      mem_beat0_d = 1'b1;
+    end
 
     // Did we acknowledge the end of an instruction?
     if (vlsu_rsp_valid_o) begin
@@ -517,6 +545,7 @@ module spatz_vlsu
     end
     // A vl0 op has no data and no controller entry: retire it locally.
     // Independent of the response channel, which may be serving another ID.
+    // TODO: move nop handling to controller instead of handling in vlsu
     if (vlsu_finished_req && commit_insn_q.vl == '0) begin
       mem_insn_finished_d[commit_insn_q.id] = 1'b0;
       mem_insn_pending_d[commit_insn_q.id]  = 1'b0;
@@ -718,6 +747,7 @@ module spatz_vlsu
   // Memory requests
   spatz_mem_req_t [NrMemPorts-1:0] spatz_mem_req;
   logic           [NrMemPorts-1:0] spatz_mem_req_valid;
+  logic           [NrMemPorts-1:0] spatz_mem_req_valid_q, spatz_mem_req_valid_d;
   logic           [NrMemPorts-1:0] spatz_mem_req_ready;
 
   // Commit-pop terms; assigned after the VRF write register, which they read.
@@ -770,6 +800,43 @@ module spatz_vlsu
   logic mem_is_load;
   assign mem_is_load = mem_spatz_req.op_mem.is_load;
 
+  for (genvar p = 0; p < NrMemPorts; p++) begin : gen_rolling_id_match
+    assign rolling_id_rd_pending[p] =
+        spatz_mem_req_valid_q[p] && (mem_rolling_id_reg[p] == rolling_id_rd_ptr_q);
+  end
+
+  // Tags every beat of insn N entering i_spatz_mem_req_register spills with
+  // rolling_id_wr_ptr_q, and gates output with rolling_id_accept
+  // The 2-entry spill registers are per-lane independent, so this allows beats
+  // from N+1 across the to push, but cannot pop until all beats from N leaves
+  // This ensures downstream still see all lanes move in lockstep at instruction
+  // boundaries without conservative stalls (stall_until_spatz_mem_req_empty =
+  // until all spill registers have drained)
+
+  // wr -> input side | rd -> output side
+  // assign new rolling_id every time last beat of insn pops
+  assign rolling_id_wr_en    = (mem_spatz_req_ready) &&              // need new id only at insn boundary
+                          (!mem_beat0_q || (|spatz_mem_req_accept)); // and if this have at least 1 beat
+  // stall with rd_pending until old insn tail elements have drained
+  assign rolling_id_rd_en    = (rolling_id_rd_ptr_q != rolling_id_wr_ptr_q) &&
+                          !(|rolling_id_rd_pending);
+  assign rolling_id_rd_ptr_d = rolling_id_rd_ptr_q + {1'b0, rolling_id_rd_en};
+  assign rolling_id_wr_ptr_d = rolling_id_wr_ptr_q + {1'b0, rolling_id_wr_en};
+  // full signal for i_spatz_mem_req spill registers
+  assign rolling_id_full     = (rolling_id_wr_ptr_q == (rolling_id_rd_ptr_d + 2'd2));
+
+  always_comb begin : proc_rolling_id_store
+    rolling_id_is_store_d = rolling_id_is_store_q;
+    if (rolling_id_rd_en) begin
+      rolling_id_is_store_d[rolling_id_rd_ptr_q] = 1'b0;
+    end
+    if (rolling_id_wr_en && str_finish_en) begin
+      rolling_id_is_store_d[rolling_id_wr_ptr_q] = 1'b1;
+    end
+  end
+
+  assign str_finish_en     =  (vlsu_finished_req && !commit_insn_q.is_load &&
+                              (commit_insn_q.vl != '0));
   // Signal when we are finished with with accessing the memory (necessary
   // for the case with more than one memory port)
   // for segmented instructions this only fires on the last segment
@@ -804,6 +871,13 @@ module spatz_vlsu
   logic  mem_contiguous;
   assign mem_contiguous = !mem_is_single_element_operation;
 
+  assign lockstep_en            = mem_contiguous;
+  assign lockstep_can_push      =
+      &(~mem_operation_valid | (spatz_mem_req_valid & spatz_mem_req_ready));
+  // for ops that do not move in lockstep, conservatively wait until
+  // i_spatz_mem_req is empty
+  assign stall_until_spatz_mem_req_empty = !lockstep_en && mem_beat0_q && (|spatz_mem_req_valid_q);
+
   // How large is an index element (in bytes)
   logic [3:0] mem_idx_single_element_size;
   assign mem_idx_single_element_size = 1'b1 << mem_spatz_req.op_mem.ew;
@@ -811,14 +885,6 @@ module spatz_vlsu
   // Number of bytes in the index vector for an indexed memory operation
   vlen_t mem_idx_vl;
   assign mem_idx_vl = (mem_spatz_req.vl >> mem_spatz_req.vtype.vsew) << mem_spatz_req.op_mem.ew;
-
-  // Is the memory address unaligned
-  logic commit_is_addr_unaligned;
-  assign commit_is_addr_unaligned = commit_insn_q.rs1[int'(MAXEW)-1:0] != '0;
-
-  // Do we have to access every single element on its own
-  logic commit_is_single_element_operation;
-  assign commit_is_single_element_operation = commit_is_addr_unaligned || !commit_insn_q.is_unit_strided || (commit_insn_q.vstart != '0);
 
   // Size of an element in the VRF
   logic [3:0] commit_single_element_size;
@@ -832,7 +898,7 @@ module spatz_vlsu
       // If offset + element size > 8, it spills into the next chunk
       mem_crosses_boundary[port] = mem_is_single_element_operation && ((byte_offset[port] + mem_single_element_size) > ELENB);
       // Toggle the phase only when the memory request for the current phase is accepted
-      if (mem_crosses_boundary[port] && spatz_mem_req_valid[port] && spatz_mem_req_ready[port]) begin
+      if (mem_crosses_boundary[port] && spatz_mem_req_valid_d[port] && spatz_mem_req_ready[port]) begin
         split_phase_d[port] = ~split_phase_q[port];
       end
     end
@@ -861,7 +927,7 @@ module spatz_vlsu
       .flush_i   (1'b0                                                                                         ),
       .empty_o   (/* Unused */                                                                                 ),
       .full_o    (offset_queue_full[port]                                                                      ),
-      .push_i    (spatz_mem_req_valid[port] && spatz_mem_req_ready[port] && mem_is_load && !split_phase_q[port]),
+      .push_i    (spatz_mem_req_valid_d[port] && spatz_mem_req_ready[port] && mem_is_load && !split_phase_q[port]),
       .data_i    (mem_req_addr_offset[port]                                                                    ),
       .data_o    (vreg_addr_offset[port]                                                                       ),
       .pop_i     (rob_pop[port] && commit_insn_q.is_load                                                       ),
@@ -1215,7 +1281,7 @@ module spatz_vlsu
       .clk_i(clk_i),
       .rst_ni(rst_ni),
       .flush_i(1'b0),
-      .push_i(spatz_mem_req_valid[port] && spatz_mem_req_ready[port] && mem_is_load && !split_phase_q[port]),
+      .push_i(spatz_mem_req_valid_d[port] && spatz_mem_req_ready[port] && mem_is_load && !split_phase_q[port]),
       .data_i({mem_crosses_boundary[port], mem_req_addr_offset[port]}),
       .pop_i(rob_push[port] && (state_q == VLSU_RunningLoad || state_q == VLSU_ReadingV0_t)),
       .data_o({rsp_is_split[port], rsp_split_offset[port]}),
@@ -1229,7 +1295,7 @@ module spatz_vlsu
     write_pending = 1'b0;
 
     for (int port = 0; port < NrMemPorts; port++) begin
-      write_pending |= (spatz_mem_req_o[port].write & spatz_mem_req_valid_o[port]);
+      write_pending |= (spatz_mem_req_o[port].write & spatz_mem_req_valid_q[port]);
     end
 
     unique case (state_q)
@@ -1288,7 +1354,7 @@ module spatz_vlsu
       mem_pending[port] = mem_pending_q[port] != '0;
 
       // New request sent
-      if (mem_is_load && spatz_mem_req_valid[port] && spatz_mem_req_ready[port] && !split_phase_q[port])
+      if (mem_is_load && spatz_mem_req_valid_d[port] && spatz_mem_req_ready[port] && !split_phase_q[port])
         mem_pending_d[port]++;
 
       // Response used
@@ -1532,8 +1598,10 @@ module spatz_vlsu
         end
 
         if (!rob_full[port] && !offset_queue_full[port] && mem_operation_valid[port]) begin
-          rob_req_id[port]     = spatz_mem_req_ready[port] & spatz_mem_req_valid[port];
-          mem_req_lvalid[port] = (!mem_is_indexed || (vrf_rvalid_i[1] && mem_idx_word_ok[port])) && mem_spatz_req.op_mem.is_load;
+          rob_req_id[port]     = spatz_mem_req_ready[port] & spatz_mem_req_valid_d[port];
+          mem_req_lvalid[port] = (!mem_is_indexed || (vrf_rvalid_i[1] && mem_idx_word_ok[port])) &&
+                                 mem_spatz_req.op_mem.is_load &&
+                                 !stall_until_spatz_mem_req_empty;
           mem_req_id[port]     = rob_id[port];
           mem_req_last[port]   = mem_operation_last[port] && (!mem_crosses_boundary[port] || split_phase_q[port]);
         end
@@ -1682,10 +1750,14 @@ module spatz_vlsu
               end
             endcase
 
-          mem_req_svalid[port] = rob_rvalid[port] && (!mem_is_indexed || (vrf_rvalid_i[1] && mem_idx_word_ok[port])) && !mem_spatz_req.op_mem.is_load && (commit_insn_q.vm || v0_t_read_done);
+          mem_req_svalid[port] =
+              rob_rvalid[port] &&
+              (!mem_is_indexed || (vrf_rvalid_i[1] && mem_idx_word_ok[port])) &&
+              !mem_spatz_req.op_mem.is_load && (mem_spatz_req.op_mem.vm || v0_t_read_done) &&
+              !stall_until_spatz_mem_req_empty;
           mem_req_id[port]     = rob_rid[port];
           mem_req_last[port]   = mem_operation_last[port] && (!mem_crosses_boundary[port] || split_phase_q[port]);
-          rob_pop[port]        = spatz_mem_req_valid[port] && spatz_mem_req_ready[port] && (!mem_crosses_boundary[port] || split_phase_q[port]);
+          rob_pop[port]        = spatz_mem_req_valid_d[port] && spatz_mem_req_ready[port] && (!mem_crosses_boundary[port] || split_phase_q[port]);
 
           // Create byte enable signal for memory request
           if (mem_is_single_element_operation) begin
@@ -1729,6 +1801,7 @@ module spatz_vlsu
     spatz_mem_req_t req;
     vlen_t len_bytes;
     logic  contiguous;
+    logic [1:0] rolling_id;
   } spatz_mem_req_with_sideband_t;
 
   for (genvar port = 0; port < NrMemPorts; port++) begin : gen_mem_req
@@ -1738,7 +1811,16 @@ module spatz_vlsu
       mem_req_with_sideband_d.req        = spatz_mem_req[port];
       mem_req_with_sideband_d.len_bytes  = mem_len_bytes[port];
       mem_req_with_sideband_d.contiguous = mem_contiguous;
+      mem_req_with_sideband_d.rolling_id = rolling_id_wr_ptr_q;
     end
+
+    // gate output handshake to prevent mismatch rolling_id and rd_ptr
+    assign rolling_id_accept[port]     = (mem_rolling_id_reg[port] == rolling_id_rd_ptr_d);
+    assign spatz_mem_req_valid_d[port] =
+        spatz_mem_req_valid[port] && !rolling_id_full &&
+        (!lockstep_en || lockstep_can_push);
+    assign spatz_mem_req_accept[port]  = spatz_mem_req_valid_d[port] && spatz_mem_req_ready[port];
+    assign spatz_mem_req_valid_o[port] = spatz_mem_req_valid_q[port] && rolling_id_accept[port];
 
     cc_spill_register #(
       .data_t(spatz_mem_req_with_sideband_t)
@@ -1747,17 +1829,18 @@ module spatz_vlsu
       .rst_ni  (rst_ni                     ),
       .clr_i  (1'b0),
       .data_i  (mem_req_with_sideband_d    ),
-      .valid_i (spatz_mem_req_valid[port]  ),
+      .valid_i (spatz_mem_req_valid_d[port]),
       .ready_o (spatz_mem_req_ready[port]  ),
-      .data_o  (mem_req_with_sideband_q    ),
-      .valid_o (spatz_mem_req_valid_o[port]),
-      .ready_i (spatz_mem_req_ready_i[port])
+      .data_o  (mem_req_with_sideband      ),
+      .valid_o (spatz_mem_req_valid_q[port]),
+      .ready_i (spatz_mem_req_ready_i[port] && rolling_id_accept[port])
     );
 
     always_comb begin : proc_mem_req_with_sideband_q
       spatz_mem_req_o[port]       = mem_req_with_sideband_q.req;
       mem_len_bytes_reg[port]     = mem_req_with_sideband_q.len_bytes;
       mem_contiguous_reg[port]    = mem_req_with_sideband_q.contiguous;
+      mem_rolling_id_reg[port]    = mem_req_with_sideband_q.rolling_id;
     end
 `ifdef MEMPOOL_SPATZ
     // ID is required in Mempool-Spatz
@@ -1778,7 +1861,10 @@ module spatz_vlsu
     assign spatz_mem_req[port].data  = mem_req_data[port];
     assign spatz_mem_req[port].strb  = mem_req_strb[port];
     assign spatz_mem_req[port].user  = '0;
-    assign spatz_mem_req_valid[port] = (state_q == VLSU_RunningLoad || state_q == VLSU_RunningStore) && (mem_req_svalid[port] || mem_req_lvalid[port]) && (!commit_insn_q.is_ordered || (port == 0));
+    assign spatz_mem_req_valid[port] =
+        (state_q == VLSU_RunningLoad || state_q == VLSU_RunningStore) &&
+        (mem_req_svalid[port] || mem_req_lvalid[port]) &&
+        (!mem_spatz_req.op_mem.is_ordered || (port == 0));
 `endif
   end
 
