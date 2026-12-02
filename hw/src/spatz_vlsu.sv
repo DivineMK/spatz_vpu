@@ -1137,21 +1137,41 @@ module spatz_vlsu
         // Port/FU 0 handles all elements sequentially; other FUs handle 0
         if (fu == 0) begin
           max_elements = commit_insn_q.vl;
-          commit_counter_en[fu] = commit_operation_valid[fu] && (commit_insn_q.is_load && vrf_req_valid_d && vrf_req_ready_d) || (!commit_insn_q.is_load && vrf_rvalid_i[0] && vrf_re_o[0] && (!mem_is_indexed || vrf_rvalid_i[1]));
         end else begin
           max_elements = '0;
-          commit_counter_en[fu] = 1'b0;
         end
       end else begin
         // Default value
         max_elements = (commit_insn_q.vl >> $clog2(N_FU*ELENB)) << $clog2(ELENB);
-        commit_counter_en[fu]      = commit_operation_valid[fu] && (commit_insn_q.is_load && vrf_req_valid_d && vrf_req_ready_d) || (!commit_insn_q.is_load && vrf_rvalid_i[0] && vrf_re_o[0] && (!mem_is_indexed || vrf_rvalid_i[1]));
 
         // Full transfer
         if (commit_insn_q.vl[$clog2(ELENB) +: $clog2(N_FU)] > fu)
           max_elements += ELENB;
         else if (commit_insn_q.vl[$clog2(N_FU*ELENB)-1:$clog2(ELENB)] == fu)
           max_elements += commit_insn_q.vl[$clog2(ELENB)-1:0];
+      end
+
+      commit_operation_valid[fu] =
+          (state_q == VLSU_RunningLoad || state_q == VLSU_RunningStore) &&
+          commit_insn_valid && (active_commit_counter[fu] != max_elements) &&
+          (catchup[fu] || (!catchup[fu] && ~|catchup));
+
+      if (commit_insn_q.is_ordered) begin
+        // Port/FU 0 handles all elements sequentially; other FUs handle 0
+        if (fu == 0) begin
+          commit_counter_en[fu] = commit_operation_valid[fu] &&
+              (commit_insn_q.is_load && vrf_req_valid_d && vrf_req_ready_d) ||
+              (!commit_insn_q.is_load && vrf_rvalid_i[0] && vrf_re_o[0] &&
+               (!commit_insn_q.is_indexed || vrf_rvalid_i[1]));
+        end else begin
+          commit_counter_en[fu] = 1'b0;
+        end
+      end else begin
+        // Default value
+        commit_counter_en[fu] = commit_operation_valid[fu] &&
+            (commit_insn_q.is_load && vrf_req_valid_d && vrf_req_ready_d) ||
+            (!commit_insn_q.is_load && vrf_rvalid_i[0] && vrf_re_o[0] &&
+             (!commit_insn_q.is_indexed || vrf_rvalid_i[1]));
       end
 
       // reset commit counter for the next segment
@@ -1161,10 +1181,6 @@ module spatz_vlsu
         commit_counter_d[fu] += ELENB;
       else if (commit_insn_q.vstart[idx_width(N_FU*ELENB)-1:$clog2(ELENB)] == fu)
         commit_counter_d[fu] += commit_insn_q.vstart[$clog2(ELENB)-1:0];
-      commit_operation_valid[fu] =
-          (state_q == VLSU_RunningLoad || state_q == VLSU_RunningStore) &&
-          commit_insn_valid && (active_commit_counter[fu] != max_elements) &&
-          (catchup[fu] || (!catchup[fu] && ~|catchup));
       commit_operation_last[fu]  = commit_operation_valid[fu] && ((max_elements - active_commit_counter[fu]) <= (commit_is_single_element_operation ? commit_single_element_size : ELENB));
       commit_counter_delta[fu]   = !commit_operation_valid[fu] ? vlen_t'('d0) : commit_is_single_element_operation ? vlen_t'(commit_single_element_size) : commit_operation_last[fu] ? (max_elements - active_commit_counter[fu]) : vlen_t'(ELENB);
       commit_counter_max[fu]     = max_elements;
@@ -1183,17 +1199,14 @@ module spatz_vlsu
       if (mem_spatz_req.op_mem.is_ordered) begin
         if (port == 0) begin
           max_elements = mem_spatz_req.vl;
-          mem_counter_en[port] = mem_operation_valid[port] && spatz_mem_req_ready[port] && spatz_mem_req_valid[port];
         end else begin
           max_elements = '0;
-          mem_counter_en[port] = 1'b0;
         end
       end else if (NrMemPorts == 1) begin
         max_elements = mem_spatz_req.vl;
       end else begin
         // Default value
         max_elements = (mem_spatz_req.vl >> $clog2(NrMemPorts*MemDataWidthB)) << $clog2(MemDataWidthB);
-        mem_counter_en[port] = mem_operation_valid[port] && spatz_mem_req_ready[port] && spatz_mem_req_valid[port];
 
         if (NrMemPorts == 1)
           max_elements = mem_spatz_req.vl;
@@ -1206,6 +1219,18 @@ module spatz_vlsu
 
       mem_operation_valid[port] =
           mem_insn_active && (max_elements != active_mem_counter[port]);
+
+      if (mem_spatz_req.op_mem.is_ordered) begin
+        if (port == 0) begin
+          mem_counter_en[port] = mem_operation_valid[port] && spatz_mem_req_ready[port] && spatz_mem_req_valid_d[port];
+        end else begin
+          mem_counter_en[port] = 1'b0;
+        end
+      end else begin
+        // Default value
+        mem_counter_en[port] = mem_operation_valid[port] && spatz_mem_req_ready[port] && spatz_mem_req_valid_d[port];
+      end
+
       mem_operation_last[port]  = mem_operation_valid[port] && ((max_elements - active_mem_counter[port]) <= (mem_is_single_element_operation ? mem_single_element_size : MemDataWidthB));
       // reset mem counter for the next segment
       mem_counter_load[port]    = mem_insn_start || seg_completed;
@@ -1608,18 +1633,6 @@ module spatz_vlsu
       end
     // Store operation
     end else begin
-      // Read new element from the register file and store it to the buffer
-      if (state_q == VLSU_RunningStore && !(|rob_full) && |commit_operation_valid) begin
-        vrf_re_o[0] = 1'b1;
-
-        for (int unsigned port = 0; port < NrMemPorts; port++) begin
-          rob_wdata[port]  = vrf_rdata_i[0][ELEN*port +: ELEN];
-          rob_wid[port]    = rob_id[port];
-          rob_req_id[port] = vrf_rvalid_i[0] && (!mem_is_indexed || vrf_rvalid_i[1]);
-          rob_push[port]   = rob_req_id[port];
-        end
-      end
-
       for (int unsigned port = 0; port < NrMemPorts; port++) begin
         vm_strb[port] = vm_wbe_store[port];
 
