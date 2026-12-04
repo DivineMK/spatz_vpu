@@ -838,31 +838,36 @@ module spatz_vlsu
   // full signal for i_spatz_mem_req spill registers
   assign rolling_id_full     = (rolling_id_wr_ptr_q == (rolling_id_rd_ptr_d + 2'd2));
 
+  // Store finish accounting
+  // TODO: handle vl=0/vstart>=vl in controller
+  logic load_mem_finished, str_mem_finished;
+  logic str_finish_en;
+
+  assign str_finish_en    =  (vlsu_finished_req && !commit_insn_q.is_load &&
+                             (commit_insn_q.vl != '0)) ||
+                             store_lookahead_mem_done;
+
   always_comb begin : proc_rolling_id_store
     rolling_id_is_store_d = rolling_id_is_store_q;
     if (rolling_id_rd_en) begin
       rolling_id_is_store_d[rolling_id_rd_ptr_q] = 1'b0;
     end
+    // rolling_id_wr_en |-> vlsu_finished_req for store insn
     if (rolling_id_wr_en && str_finish_en) begin
       rolling_id_is_store_d[rolling_id_wr_ptr_q] = 1'b1;
     end
   end
 
-  assign str_finish_en     =  (vlsu_finished_req && !commit_insn_q.is_load &&
-                              (commit_insn_q.vl != '0)) ||
-                              store_lookahead_mem_done;
+  // rolling_id_rd_en is asserted 1 cycle after the last beat drains
+  assign str_mem_finished = rolling_id_rd_en && rolling_id_is_store_q[rolling_id_rd_ptr_q];
+  assign load_mem_finished = vlsu_finished_req && commit_insn_q.is_load;
+
   // Signal when we are finished with with accessing the memory (necessary
   // for the case with more than one memory port)
   // for segmented instructions this only fires on the last segment
-  always_comb begin : mem_acc_finished
-    if (commit_is_segmented)
-      spatz_mem_finished_o = commit_insn_valid && &commit_port_finished_d && mem_seg_done &&
-          (seg_cnt_q == (commit_seg_nf[2:0] - 3'd1));
-    else
-      spatz_mem_finished_o = commit_insn_valid && &commit_port_finished_d && mem_seg_done;
-  end
-
-  assign spatz_mem_str_finished_o = spatz_mem_finished_o && !commit_insn_q.is_load;
+  // TODO: add handling for vl=0 cases at controller
+  assign spatz_mem_finished_o = load_mem_finished || str_mem_finished;
+  assign spatz_mem_str_finished_o = str_mem_finished;
 
   // Do we start at the very fist element
   logic mem_is_vstart_zero;
