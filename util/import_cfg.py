@@ -48,9 +48,13 @@ if not cfg:
           f"defaults.", file=sys.stderr)
     cfg = DEFAULT_SPATZ_CFG
 
-spatz_cfg = {'spatz': {k: cfg[k] for k in SPATZ_KEYS if k in cfg}}
+# Cluster-generated configs can be partial (for example, they can provide
+# rvf/rvd without a native ISA string or divsqrt_is_shared). Preserve supplied
+# values, but fill omitted parameters from the documented native default.
+spatz_cfg = {'spatz': DEFAULT_SPATZ_CFG.copy()}
+spatz_cfg['spatz'].update({k: cfg[k] for k in SPATZ_KEYS if k in cfg})
 
-if 'isa' not in spatz_cfg['spatz']:
+if 'isa' not in cfg:
     cores = cfg.get('cores')
     if cores and 'isa' in cores[0]:
         spatz_cfg['spatz']['isa'] = cores[0]['isa']
