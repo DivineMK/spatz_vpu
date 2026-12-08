@@ -309,10 +309,10 @@ module spatz_vlsu
   vlen_t [NrMemPorts-1:0] mem_counter_d;
   vlen_t [NrMemPorts-1:0] mem_counter_d_load;
   vlen_t [NrMemPorts-1:0] mem_counter_q;
-  vlen_t [NrMemPorts-1:0] mem_len_bytes;
-  vlen_t [NrMemPorts-1:0] mem_len_bytes_reg;
-  logic  [NrMemPorts-1:0] mem_contiguous_reg;
-  logic  [NrMemPorts-1:0][1:0] mem_rolling_id_reg;
+  vlen_t [NrMemPorts-1:0] mem_len_bytes_d;
+  vlen_t [NrMemPorts-1:0] mem_len_bytes_q;
+  logic  [NrMemPorts-1:0] mem_contiguous_q;
+  logic  [NrMemPorts-1:0][1:0] mem_rolling_id_q;
   logic  [NrMemPorts-1:0] mem_port_finished_d;
   vlen_t [NrMemPorts-1:0] active_mem_counter;
 
@@ -815,7 +815,7 @@ module spatz_vlsu
 
   for (genvar p = 0; p < NrMemPorts; p++) begin : gen_rolling_id_match
     assign rolling_id_rd_pending[p] =
-        spatz_mem_req_valid_q[p] && (mem_rolling_id_reg[p] == rolling_id_rd_ptr_q);
+        spatz_mem_req_valid_q[p] && (mem_rolling_id_q[p] == rolling_id_rd_ptr_q);
   end
 
   // Tags every beat of insn N entering i_spatz_mem_req_register spills with
@@ -831,6 +831,7 @@ module spatz_vlsu
   assign rolling_id_wr_en    = (mem_spatz_req_ready) &&              // need new id only at insn boundary
                           (!mem_beat0_q || (|spatz_mem_req_accept)); // and if this have at least 1 beat
   // stall with rd_pending until old insn tail elements have drained
+  // then retire current rolling_id
   assign rolling_id_rd_en    = (rolling_id_rd_ptr_q != rolling_id_wr_ptr_q) &&
                           !(|rolling_id_rd_pending);
   assign rolling_id_rd_ptr_d = rolling_id_rd_ptr_q + {1'b0, rolling_id_rd_en};
@@ -1308,9 +1309,9 @@ module spatz_vlsu
 
       beat_index  = active_mem_counter[port] >> $clog2(MemDataWidthB);
       if (mem_is_single_element_operation)
-        mem_len_bytes[port] = mem_single_element_size;
+        mem_len_bytes_d[port] = mem_single_element_size;
       else
-        mem_len_bytes[port] = mem_spatz_req.vl -
+        mem_len_bytes_d[port] = mem_spatz_req.vl -
             (beat_index << $clog2(BeatBytes));
 
       // Index counter
@@ -1887,40 +1888,40 @@ module spatz_vlsu
   for (genvar port = 0; port < NrMemPorts; port++) begin : gen_mem_req
     spatz_mem_req_with_sideband_t mem_req_with_sideband_d, mem_req_with_sideband_q;
 
-    always_comb begin : proc_mem_req_with_sideband_d
-      mem_req_with_sideband_d.req        = spatz_mem_req[port];
-      mem_req_with_sideband_d.len_bytes  = mem_len_bytes[port];
-      mem_req_with_sideband_d.contiguous = mem_contiguous;
-      mem_req_with_sideband_d.rolling_id = rolling_id_wr_ptr_q;
-    end
-
     // gate output handshake to prevent mismatch rolling_id and rd_ptr
-    assign rolling_id_accept[port]     = (mem_rolling_id_reg[port] == rolling_id_rd_ptr_d);
+    assign rolling_id_accept[port]     = (mem_rolling_id_q[port] == rolling_id_rd_ptr_d);
     assign spatz_mem_req_valid_d[port] =
         spatz_mem_req_valid[port] && !rolling_id_full &&
         (!lockstep_en || lockstep_can_push);
     assign spatz_mem_req_accept[port]  = spatz_mem_req_valid_d[port] && spatz_mem_req_ready[port];
     assign spatz_mem_req_valid_o[port] = spatz_mem_req_valid_q[port] && rolling_id_accept[port];
 
+    always_comb begin : proc_mem_req_with_sideband_d
+      mem_req_with_sideband_d.req        = spatz_mem_req[port];
+      mem_req_with_sideband_d.len_bytes  = mem_len_bytes_d[port];
+      mem_req_with_sideband_d.contiguous = mem_contiguous;
+      mem_req_with_sideband_d.rolling_id = rolling_id_wr_ptr_q;
+    end
+
     cc_spill_register #(
       .data_t(spatz_mem_req_with_sideband_t)
     ) i_spatz_mem_req_register (
       .clk_i   (clk_i                      ),
       .rst_ni  (rst_ni                     ),
-      .clr_i  (1'b0),
+      .clr_i   (1'b0),
       .data_i  (mem_req_with_sideband_d    ),
       .valid_i (spatz_mem_req_valid_d[port]),
       .ready_o (spatz_mem_req_ready[port]  ),
-      .data_o  (mem_req_with_sideband      ),
+      .data_o  (mem_req_with_sideband_q    ),
       .valid_o (spatz_mem_req_valid_q[port]),
       .ready_i (spatz_mem_req_ready_i[port] && rolling_id_accept[port])
     );
 
-    always_comb begin : proc_mem_req_with_sideband_q
-      spatz_mem_req_o[port]       = mem_req_with_sideband_q.req;
-      mem_len_bytes_reg[port]     = mem_req_with_sideband_q.len_bytes;
-      mem_contiguous_reg[port]    = mem_req_with_sideband_q.contiguous;
-      mem_rolling_id_reg[port]    = mem_req_with_sideband_q.rolling_id;
+    always_comb begin: proc_mem_req_with_sideband_q
+      spatz_mem_req_o[port]  = mem_req_with_sideband_q.req;
+      mem_len_bytes_q[port]  = mem_req_with_sideband_q.len_bytes;
+      mem_contiguous_q[port] = mem_req_with_sideband_q.contiguous;
+      mem_rolling_id_q[port] = mem_req_with_sideband_q.rolling_id;
     end
 `ifdef MEMPOOL_SPATZ
     // ID is required in Mempool-Spatz
