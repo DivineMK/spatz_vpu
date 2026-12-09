@@ -799,8 +799,8 @@ module spatz_controller
       end
 `endif
 
-      // WAW and WAR hazards
-      if (spatz_req.use_vd) begin
+      // WAW and WAR hazards (stores only read vd via vd_is_src; do not claim write_table)
+      if (spatz_req.use_vd && !(spatz_req.ex_unit == LSU && !spatz_req.op_mem.is_load)) begin
         vd_base_d[spatz_req.id] = spatz_req.vd;
         scoreboard_d[spatz_req.id].deps |= raw_vd | war_vd;
         for (int unsigned v = 0; v < NRVREG; v++)
