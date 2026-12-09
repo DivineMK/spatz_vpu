@@ -42,6 +42,8 @@ module spatz_controller
     input  logic                                   vlsu_mem_finished_i,
     // Stall while memory operations issued by the controller are unfinished.
     output logic                                   vlsu_insn_busy_o,
+    output logic                                   vlsu_nop_finished_o,
+    output logic                                   vlsu_nop_str_finished_o,
 
     // FPU untimed sidechannel
     input  roundmode_e                             fpu_rnd_mode_i,
@@ -99,6 +101,8 @@ module spatz_controller
   // Spatz request
   spatz_req_t spatz_req;
   logic       spatz_req_valid;
+  logic       lsu_is_nop;
+  logic       lsu_nop_retire;
 `ifdef VENTAGLIO
   logic       spatz_req_vtl_illegal;
 `endif
@@ -279,15 +283,8 @@ module spatz_controller
   localparam int unsigned VlsuFenceCntWidth = $clog2(VlsuFenceCnt + 1);
   logic [VlsuFenceCntWidth-1:0] fence_cnt_d, fence_cnt_q;
   always_comb begin
-    fence_cnt_d = fence_cnt_q;
-    // dont change cnt if both issue and finished in same cycle
-    if (vlsu_mem_issue && vlsu_mem_finished_i) begin
-      fence_cnt_d = fence_cnt_q;
-    end else if (vlsu_mem_issue && fence_cnt_q != {VlsuFenceCntWidth{1'b1}}) begin
-      fence_cnt_d = fence_cnt_q + 1'b1;
-    end else if (vlsu_mem_finished_i && fence_cnt_q != '0) begin
-      fence_cnt_d = fence_cnt_q - 1'b1;
-    end
+    fence_cnt_d = fence_cnt_q + VlsuFenceCntWidth'(vlsu_mem_issue) -
+        VlsuFenceCntWidth'(vlsu_mem_finished_i) - VlsuFenceCntWidth'(lsu_nop_retire);
   end
   `FF(fence_cnt_q, fence_cnt_d, '0)
 
@@ -333,6 +330,13 @@ module spatz_controller
   // in every branch of ex_issue the issued vl is zero only if vl_q is zero (scalar ops force vl = 1)
   logic issue_vl_nz;
   assign issue_vl_nz = (vl_q != '0) || (buffer_spatz_req.op_arith.is_scalar && (buffer_spatz_req.ex_unit inside {VFU, SLD}));
+
+  // LSU instructions with vl == 0 or vstart >= vl are no-ops
+  assign lsu_is_nop              = (buffer_spatz_req.ex_unit == LSU) &&
+                                   ((vl_q == '0) || (vstart_q >= vl_q));
+  assign lsu_nop_retire          = spatz_req_valid && lsu_is_nop;
+  assign vlsu_nop_finished_o     = lsu_nop_retire;
+  assign vlsu_nop_str_finished_o = lsu_nop_retire && !buffer_spatz_req.op_mem.is_load;
 
   ////////////////
   // Scoreboard //
@@ -688,7 +692,8 @@ module spatz_controller
 `endif
 
     // Initialize the scoreboard metadata if we have a new instruction issued.
-    if (spatz_req_valid && spatz_req.ex_unit != CON && (issue_vl_nz || spatz_req.op_arith.is_reduction)) begin
+    if (spatz_req_valid && !lsu_is_nop && spatz_req.ex_unit != CON &&
+        (issue_vl_nz || spatz_req.op_arith.is_reduction)) begin
 `ifdef VENTAGLIO
       // VTL forward extension
       vtl_table_d[spatz_req.id] = '{use_vtl: 1'b0, write: '0, read: '0}; // init a table entry
@@ -808,7 +813,8 @@ module spatz_controller
       seg_writer_d[spatz_req.id] = spatz_req.ex_unit == LSU && spatz_req.op_mem.is_load && (nf_fields > 1);
 
       // Is this a risky instruction which should not chain?
-      if (spatz_req.op inside {VSLIDEUP, VSLIDEDOWN, VLSE, VLSEG, VLXE, VSSE, VSSEG, VSXE})
+      if ((spatz_req.op inside {VSLIDEUP, VSLIDEDOWN, VLSE, VLSEG, VLXE, VSSE, VSSEG, VSXE}) ||
+          (spatz_req.vstart != '0))
         scoreboard_d[spatz_req.id].prevent_chaining = 1'b1;
 
       // Is this a narrowing or widening instruction?
@@ -866,7 +872,7 @@ module spatz_controller
   assign stall       = (vfu_stall | vlsu_stall | vsldu_stall | vtl_stall | csr_stall)
                        & req_buffer_valid;
   assign vfu_stall   = ~vfu_req_ready_i & (spatz_req.ex_unit == VFU);
-  assign vlsu_stall  = ~vlsu_req_ready_i & (spatz_req.ex_unit == LSU);
+  assign vlsu_stall  = ~vlsu_req_ready_i & (spatz_req.ex_unit == LSU) & ~lsu_is_nop;
   // The CSR response has no other backpressure
   assign csr_stall   = ~rsp_ready_d & (spatz_req.ex_unit == CON);
 `ifdef VENTAGLIO
@@ -997,8 +1003,8 @@ module spatz_controller
     running_insn_d = running_insn_q;
 
     // New instruction!
-    // A vl=0 op retires with no response, so tracking it would never clear
-    if (spatz_req_valid && spatz_req.ex_unit != CON &&
+    // A vl=0 or vstart>=vl LSU op retires with no unit response, so do not track it
+    if (spatz_req_valid && !lsu_is_nop && spatz_req.ex_unit != CON &&
         (issue_vl_nz || spatz_req.op_arith.is_reduction))
       running_insn_d[next_insn_id] = 1'b1;
 
@@ -1171,6 +1177,6 @@ module spatz_controller
       spatz_req_o.vtype.vlmul = rvv_pkg::vlmul_e'(emul_log2[2:0]);
     end
   end
-  assign spatz_req_valid_o = spatz_req_valid;
+  assign spatz_req_valid_o = spatz_req_valid && !lsu_is_nop;
 
 endmodule : spatz_controller

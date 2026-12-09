@@ -500,8 +500,7 @@ module spatz_vlsu
   `FF(store_lookahead_active_q, store_lookahead_active_d, 1'b0)
 
   logic mem_req_seg_finished;
-  // Stalled mem op before mem_insn_start (an ID reused by a vl=0 op) must
-  // neither issue nor retire using the counter of previous op
+  // Stalled mem op before mem_insn_start must neither issue nor retire using old op counters
   assign mem_insn_active      = mem_spatz_req_valid && (mem_insn_started_q || mem_insn_start);
   assign mem_req_seg_finished = &mem_port_finished_d && mem_insn_active;
 
@@ -546,8 +545,7 @@ module spatz_vlsu
         mem_spatz_req_ready = 1'b0;
     end
 
-    // Clear when op queue pop
-    // Need priority over mem_insn_start to immediately pop vl=0 ops
+    // Clear when op queue pops (priority over mem_insn_start for single-beat ops)
     if (mem_spatz_req_ready) begin
       mem_insn_started_d = 1'b0;
       mem_beat0_d = 1'b1;
@@ -557,13 +555,6 @@ module spatz_vlsu
     if (vlsu_rsp_valid_o) begin
       mem_insn_finished_d[vlsu_rsp_o.id] = 1'b0;
       mem_insn_pending_d[vlsu_rsp_o.id]  = 1'b0;
-    end
-    // A vl0 op has no data and no controller entry: retire it locally.
-    // Independent of the response channel, which may be serving another ID.
-    // TODO: move nop handling to controller instead of handling in vlsu
-    if (vlsu_finished_req && commit_insn_q.vl == '0) begin
-      mem_insn_finished_d[commit_insn_q.id] = 1'b0;
-      mem_insn_pending_d[commit_insn_q.id]  = 1'b0;
     end
   end
 
@@ -841,13 +832,11 @@ module spatz_vlsu
   assign rolling_id_full     = (rolling_id_wr_ptr_q == (rolling_id_rd_ptr_d + 2'd2));
 
   // Store finish accounting
-  // TODO: handle vl=0/vstart>=vl in controller
   logic load_mem_finished, str_mem_finished;
   logic str_finish_en;
 
-  assign str_finish_en    =  (vlsu_finished_req && !commit_insn_q.is_load &&
-                             (commit_insn_q.vl != '0)) ||
-                             store_lookahead_mem_done;
+  assign str_finish_en = (vlsu_finished_req && !commit_insn_q.is_load) ||
+                         store_lookahead_mem_done;
 
   always_comb begin : proc_rolling_id_store
     rolling_id_is_store_d = rolling_id_is_store_q;
@@ -861,14 +850,13 @@ module spatz_vlsu
   end
 
   // rolling_id_rd_en is asserted 1 cycle after the last beat drains
-  assign str_mem_finished = rolling_id_rd_en && rolling_id_is_store_q[rolling_id_rd_ptr_q];
+  assign str_mem_finished  = rolling_id_rd_en && rolling_id_is_store_q[rolling_id_rd_ptr_q];
   assign load_mem_finished = vlsu_finished_req && commit_insn_q.is_load;
 
-  // Signal when we are finished with with accessing the memory (necessary
+  // Signal when we are finished with accessing the memory (necessary
   // for the case with more than one memory port)
   // for segmented instructions this only fires on the last segment
-  // TODO: add handling for vl=0 cases at controller
-  assign spatz_mem_finished_o = load_mem_finished || str_mem_finished;
+  assign spatz_mem_finished_o     = load_mem_finished || str_mem_finished;
   assign spatz_mem_str_finished_o = str_mem_finished;
 
   // Do we start at the very fist element
@@ -1056,8 +1044,7 @@ module spatz_vlsu
   assign vlsu_rsp_o       = coalesce_q.rsp_valid && coalesce_commit ? coalesce_q.rsp :
       '{id: (store_lookahead_mem_done ? mem_spatz_req.id : commit_insn_q.id), default: '0};
   assign vlsu_rsp_valid_o = coalesce_q.rsp_valid && coalesce_commit ? vrf_wvalid_i :
-      (store_lookahead_mem_done ||
-       (vlsu_finished_req && !commit_insn_q.is_load && commit_insn_q.vl != '0));
+      (store_lookahead_mem_done || (vlsu_finished_req && !commit_insn_q.is_load));
 
   always_comb begin : coalesce_proc
     coalesce_d       = coalesce_q;
@@ -1379,8 +1366,7 @@ module spatz_vlsu
 
     unique case (state_q)
       VLSU_RunningLoad: begin
-        if(commit_insn_valid && !commit_insn_q.vm && !v0_t_read_done &&
-           commit_insn_q.vl != '0)
+        if(commit_insn_valid && !commit_insn_q.vm && !v0_t_read_done)
           state_d = VLSU_ReadingV0_t;
         if (commit_insn_valid && !commit_insn_q.is_load)
           if (&rob_empty)
@@ -1397,7 +1383,7 @@ module spatz_vlsu
 
       VLSU_RunningStore: begin
         if (!store_lookahead_active_q && commit_insn_valid && !commit_insn_q.vm &&
-            !v0_t_read_done && commit_insn_q.vl != '0)
+            !v0_t_read_done)
           state_d = VLSU_ReadingV0_t;
         if (!store_lookahead_active_q && commit_insn_valid && commit_insn_q.is_load)
           if (&rob_empty)
@@ -1975,4 +1961,10 @@ module spatz_vlsu
   if (NrMemPorts != 2**$clog2(NrMemPorts))
     $error("[spatz_vlsu] The NrMemPorts parameter needs to be a power of two");
 
+  `ASSERT(VlsuNonEmptyOp_A,
+          spatz_req_valid_i && (spatz_req_i.ex_unit == LSU) |->
+          (spatz_req_i.vl != '0) && (spatz_req_i.vstart < spatz_req_i.vl))
+
+  `ASSERT(VlsuNoSimultaneousLoadStoreFinish_A,
+          !(load_mem_finished && str_mem_finished))
 endmodule : spatz_vlsu
