@@ -788,6 +788,7 @@ module spatz import spatz_pkg::*; import rvv_pkg::*; import fpnew_pkg::*; import
   // Burst metadata is not implemented for the double-bandwidth VLSU.
   assign spatz_mem_len_bytes_o = '0;
   assign spatz_mem_contiguous_o = 1'b0;
+  assign spatz_mem_last_o = '0;
 
   spatz_doublebw_vlsu #(
     .NrMemPorts      (NrMemPorts      ),
@@ -861,6 +862,7 @@ module spatz import spatz_pkg::*; import rvv_pkg::*; import fpnew_pkg::*; import
     .spatz_mem_req_ready_i   (spatz_mem_req_ready_i                                ),
     .spatz_mem_len_bytes_o   (spatz_mem_len_bytes_o                                ),
     .spatz_mem_contiguous_o  (spatz_mem_contiguous_o                               ),
+    .spatz_mem_last_o        (spatz_mem_last_o                                     ),
     .spatz_mem_rsp_i         (spatz_mem_rsp_i                                      ),
     .spatz_mem_rsp_valid_i   (spatz_mem_rsp_valid_i                                ),
     .spatz_mem_finished_o    (spatz_mem_finished                                   ),

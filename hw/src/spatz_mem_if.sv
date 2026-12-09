@@ -102,7 +102,7 @@ module spatz_mem_if #(
 
   localparam int unsigned RequestChannelWidthBits = $bits(spatz_req_chan_t);
   localparam int unsigned GroupFifoDataWidthBits =
-      NrPorts * (1 + RequestChannelWidthBits) + BytesWidth + 1;
+      NrPorts * (1 + RequestChannelWidthBits) + BytesWidth + 2;
   typedef logic [GroupFifoDataWidthBits-1:0] group_fifo_data_t;
   typedef logic [cc_pkg::cnt_width(TcdmMaxOutstanding)-1:0] tcdm_count_t;
 
@@ -166,15 +166,17 @@ module spatz_mem_if #(
   // Join VLSU ports, align and convert to AXI
   //////////////////////////////////////////////
   spatz_req_chan_t [NrPorts-1:0] lane_chan;
-  logic [NrPorts-1:0] lane_mask;
-  logic [BytesWidth-1:0] head_len_bytes;
-  logic head_contiguous;
+  logic            [NrPorts-1:0] lane_mask;
+  logic         [BytesWidth-1:0] head_len_bytes;
+  logic                          head_contiguous;
+  logic                          head_last;
+
   assign lane_chan = fifo_data_o[NrPorts*RequestChannelWidthBits-1:0];
   assign lane_mask = fifo_data_o[NrPorts*RequestChannelWidthBits +: NrPorts];
-  assign head_contiguous = fifo_data_o[
-      NrPorts*RequestChannelWidthBits + NrPorts];
+  assign head_contiguous = fifo_data_o[NrPorts*RequestChannelWidthBits + NrPorts];
+  assign head_last = fifo_data_o[NrPorts*RequestChannelWidthBits + NrPorts + 1];
   assign head_len_bytes = fifo_data_o[
-      NrPorts*RequestChannelWidthBits + NrPorts + 1 +: BytesWidth];
+      NrPorts*RequestChannelWidthBits + NrPorts + 2 +: BytesWidth];
 
   spatz_join_req_t [NrPorts-1:0] spatz_join_slv_req;
   spatz_join_rsp_t [NrPorts-1:0] spatz_join_slv_rsp;
@@ -250,6 +252,7 @@ module spatz_mem_if #(
       .up_req_ready_o(/* unused */),
       .up_len_bytes_i(realign_len_bytes),
       .up_contiguous_i(head_contiguous),
+      .up_last_i(head_last),   // used for assertion
       .up_rsp_o(join_wide_rsp),
       .up_rsp_ready_i(read_rsp_mask_valid),
       .dn_req_o(spatz_wide_req),

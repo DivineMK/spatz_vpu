@@ -52,6 +52,7 @@ module spatz_vlsu
     input  logic           [NrMemPorts-1:0] spatz_mem_req_ready_i,
     output logic           [BytesWidth-1:0] spatz_mem_len_bytes_o,
     output logic                            spatz_mem_contiguous_o,
+    output logic                            spatz_mem_last_o,
     //  Memory Response
     input  spatz_mem_rsp_t [NrMemPorts-1:0] spatz_mem_rsp_i,
     input  logic           [NrMemPorts-1:0] spatz_mem_rsp_valid_i,
@@ -313,6 +314,7 @@ module spatz_vlsu
   vlen_t [NrMemPorts-1:0] mem_len_bytes_d;
   vlen_t [NrMemPorts-1:0] mem_len_bytes_q;
   logic  [NrMemPorts-1:0] mem_contiguous_q;
+  logic  [NrMemPorts-1:0] mem_last_q;
   logic  [NrMemPorts-1:0][1:0] mem_rolling_id_q;
   logic  [NrMemPorts-1:0] mem_port_finished_d;
   vlen_t [NrMemPorts-1:0] active_mem_counter;
@@ -1870,8 +1872,19 @@ module spatz_vlsu
     spatz_mem_req_t req;
     vlen_t len_bytes;
     logic  contiguous;
+    logic  last;
     logic [1:0] rolling_id;
   } spatz_mem_req_with_sideband_t;
+
+  logic mem_group_last;
+  always_comb begin : proc_mem_group_last
+    mem_group_last = |spatz_mem_req_accept;
+    for (int p = 0; p < NrMemPorts; p++) begin
+      if (mem_operation_valid[p]) begin
+        mem_group_last &= spatz_mem_req_accept[p] && mem_req_last[p];
+      end
+    end
+  end
 
   for (genvar port = 0; port < NrMemPorts; port++) begin : gen_mem_req
     spatz_mem_req_with_sideband_t mem_req_with_sideband_d, mem_req_with_sideband_q;
@@ -1888,6 +1901,7 @@ module spatz_vlsu
       mem_req_with_sideband_d.req        = spatz_mem_req[port];
       mem_req_with_sideband_d.len_bytes  = mem_len_bytes_d[port];
       mem_req_with_sideband_d.contiguous = mem_contiguous;
+      mem_req_with_sideband_d.last       = mem_group_last;
       mem_req_with_sideband_d.rolling_id = rolling_id_wr_ptr_q;
     end
 
@@ -1909,6 +1923,7 @@ module spatz_vlsu
       spatz_mem_req_o[port]  = mem_req_with_sideband_q.req;
       mem_len_bytes_q[port]  = mem_req_with_sideband_q.len_bytes;
       mem_contiguous_q[port] = mem_req_with_sideband_q.contiguous;
+      mem_last_q[port]       = mem_req_with_sideband_q.last;
       mem_rolling_id_q[port] = mem_req_with_sideband_q.rolling_id;
     end
 `ifdef MEMPOOL_SPATZ
@@ -1940,10 +1955,12 @@ module spatz_vlsu
   always_comb begin : proc_head_len_bytes
     spatz_mem_len_bytes_o  = '0;
     spatz_mem_contiguous_o = 1'b0;
+    spatz_mem_last_o       = 1'b0;
     for (int p = NrMemPorts-1; p >= 0; p--) begin
       if (spatz_mem_req_valid_o[p]) begin
         spatz_mem_len_bytes_o  = mem_len_bytes_q[p];
         spatz_mem_contiguous_o = mem_contiguous_q[p];
+        spatz_mem_last_o       = mem_last_q[p];
       end
     end
   end

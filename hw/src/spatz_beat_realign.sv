@@ -25,6 +25,7 @@ module spatz_beat_realign #(
     output logic up_req_ready_o,
     input  logic [BytesWidth-1:0] up_len_bytes_i,
     input  logic up_contiguous_i,
+    input  logic up_last_i,
     // Upstream response to the lane join.
     output wide_rsp_t up_rsp_o,
     input  logic up_rsp_ready_i,
@@ -80,10 +81,12 @@ module spatz_beat_realign #(
   logic [AddrWidth-1:0] aligned_addr;
   logic [LenBeatsWidth-1:0] aligned_beats;
   logic [LenBeatsWidth-1:0] up_len_beats;
+  logic up_is_last;
   logic aligned_last;
 
   // Derive the source beat count from VLSU
   assign up_len_beats = LenBeatsWidth'((up_len_bytes_i + StrbWidth - 1) >> $clog2(StrbWidth));
+  assign up_is_last   = up_contiguous_i ? up_last_i : 1'b1;
 
   // Shift each beat by `offset` and carry tail of previous beat into the next block
   assign aligned_off = up_req_i.q.addr[OffWidth-1:0];
@@ -101,7 +104,7 @@ module spatz_beat_realign #(
                          StrbWidth - 1) >> $clog2(StrbWidth));
 
   // last aligned beat
-  assign aligned_last = (up_len_beats == 1) && (aligned_beats == 1);
+  assign aligned_last = up_is_last && (aligned_beats == 1);
 
   // Pick the block to send: the extra_beat block, or the upstream beat.
   always_comb begin : proc_block
@@ -162,7 +165,7 @@ module spatz_beat_realign #(
       aligning_burst_d   = up_contiguous_i && !(aligned_last);
       prev_beat_data_d   = aligned_tail_data;
       prev_beat_strb_d   = aligned_tail_strb;
-      extra_beat_d       = (up_len_beats == 1) && (aligned_beats == 2);
+      extra_beat_d       = up_is_last && (aligned_beats == 2);
       extra_beat_addr_d  = aligned_addr + StrbWidth;
       extra_beat_write_d = up_req_i.q.write;
       extra_beat_off_d   = aligned_off;
@@ -285,4 +288,6 @@ module spatz_beat_realign #(
   // and + StrbWidth - 1 for ceiling
   `ASSERT_INIT(LenBeatsWidthNotEnough,
                LenBeatsWidth >= $clog2((1 << (BytesWidth-1) + (StrbWidth - 1) + StrbWidth - 1) / StrbWidth))
+  `ASSERT(ContiguousLastMatchesLenBeats_A,
+          up_req_i.q_valid && up_contiguous_i |-> (up_last_i == (up_len_beats == 1)))
 endmodule
