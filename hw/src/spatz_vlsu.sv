@@ -238,6 +238,7 @@ module spatz_vlsu
   logic  [NrMemPorts-1:0] rob_rvalid;
   elen_t [NrMemPorts-1:0] rob_rdata;
   logic  [NrMemPorts-1:0] rob_pop;
+  logic  [NrMemPorts-1:0] load_rob_pop;
   id_t   [NrMemPorts-1:0] rob_rid;
   logic  [NrMemPorts-1:0] rob_req_id;
   id_t   [NrMemPorts-1:0] rob_id;
@@ -981,7 +982,7 @@ module spatz_vlsu
       .push_i    (spatz_mem_req_valid_d[port] && spatz_mem_req_ready[port] && mem_is_load && !split_phase_q[port]),
       .data_i    (mem_req_addr_offset[port]                                                                    ),
       .data_o    (vreg_addr_offset[port]                                                                       ),
-      .pop_i     (rob_pop[port] && commit_insn_q.is_load && !store_lookahead_active_q),
+      .pop_i     (load_rob_pop[port]                                                                           ),
       .usage_o   (/* Unused */                                                                                 )
     );
   end: gen_offset_queue
@@ -1213,18 +1214,18 @@ module spatz_vlsu
         // Port/FU 0 handles all elements sequentially; other FUs handle 0
         if (fu == 0) begin
           commit_counter_en[fu] = commit_operation_valid[fu] &&
-              (commit_insn_q.is_load && vrf_req_valid_d && vrf_req_ready_d) ||
-              (!commit_insn_q.is_load && vrf_rvalid_i[0] && vrf_re_o[0] &&
-               (!commit_insn_q.is_indexed || vrf_rvalid_i[1]));
+              ((commit_insn_q.is_load && vrf_req_valid_d && vrf_req_ready_d) ||
+               (!commit_insn_q.is_load && vrf_rvalid_i[0] && vrf_re_o[0] &&
+                (!commit_insn_q.is_indexed || vrf_rvalid_i[1])));
         end else begin
           commit_counter_en[fu] = 1'b0;
         end
       end else begin
         // Default value
         commit_counter_en[fu] = commit_operation_valid[fu] &&
-            (commit_insn_q.is_load && vrf_req_valid_d && vrf_req_ready_d) ||
-            (!commit_insn_q.is_load && vrf_rvalid_i[0] && vrf_re_o[0] &&
-             (!commit_insn_q.is_indexed || vrf_rvalid_i[1]));
+            ((commit_insn_q.is_load && vrf_req_valid_d && vrf_req_ready_d) ||
+             (!commit_insn_q.is_load && vrf_rvalid_i[0] && vrf_re_o[0] &&
+              (!commit_insn_q.is_indexed || vrf_rvalid_i[1])));
       end
 
       // reset commit counter for the next segment
@@ -1424,7 +1425,7 @@ module spatz_vlsu
   logic [NrMemPorts-1:0][idx_width(NrOutstandingLoads):0] mem_pending_d, mem_pending_q;
   logic [NrMemPorts-1:0] mem_pending;
   `FF(mem_pending_q, mem_pending_d, '{default: '0})
-  always_comb begin
+  always_comb begin : proc_load_mem_pending
     // Maintain state
     mem_pending_d = mem_pending_q;
 
@@ -1436,8 +1437,7 @@ module spatz_vlsu
         mem_pending_d[port]++;
 
       // Response used
-      if (!store_lookahead_active_q && commit_insn_q.is_load &&
-          rob_rvalid[port] && rob_pop[port])
+      if (load_rob_pop[port])
         mem_pending_d[port]--;
     end
   end
@@ -1524,9 +1524,10 @@ module spatz_vlsu
 
     rob_wdata = '0;
     rob_wid   = '0;
-    rob_push  = '0;
-    rob_pop   = '0;
-    rob_req_id = '0;
+    rob_push     = '0;
+    rob_pop      = '0;
+    load_rob_pop = '0;
+    rob_req_id   = '0;
 
     rsp_phase_d  = rsp_phase_q;
     rsp_buffer_d = rsp_buffer_q;
@@ -1594,7 +1595,9 @@ module spatz_vlsu
             endcase
 
           // Pop stored element and free space in buffer
-          rob_pop[port] = rob_rvalid[port] && vrf_req_valid_d && vrf_req_ready_d && commit_counter_en[port];
+          load_rob_pop[port] = rob_rvalid[port] && vrf_req_valid_d &&
+                               vrf_req_ready_d && commit_counter_en[port];
+          rob_pop[port]      = load_rob_pop[port];
 
           // Shift data to correct position if we have a strided memory access
           if (!commit_insn_q.is_unit_strided)
@@ -1711,9 +1714,12 @@ module spatz_vlsu
           end
 
           rob_wid[port]    = rob_id[port];
-          rob_req_id[port] = vrf_rvalid_i[0] && (!mem_is_indexed || vrf_rvalid_i[1]);
           // Prevent unused ROBs from filling up and causing a deadlock
-          rob_push[port]   = rob_req_id[port] && (!commit_insn_q.is_ordered || port == 0);
+          rob_req_id[port] = vrf_rvalid_i[0] &&
+                             (!commit_insn_q.is_indexed || vrf_rvalid_i[1]) &&
+                             commit_operation_valid[port] &&
+                             (!commit_insn_q.is_ordered || port == 0);
+          rob_push[port]   = rob_req_id[port];
         end
 
         // Read element from buffer and execute memory request
@@ -1867,10 +1873,6 @@ module spatz_vlsu
                 (mem_spatz_req.op_mem.vm ? {ELENB{1'b1}} :
                  vm_masking[mem_slice_base[port] + port*ELENB +: ELENB]);
           end
-        end else begin
-          // Clear empty buffer id requests
-          if (!rob_empty[port] && !store_lookahead_active_q)
-            rob_pop[port] = 1'b1;
         end
       end
     end
