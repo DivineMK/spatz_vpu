@@ -18,6 +18,7 @@
 
 module spatz import spatz_pkg::*; import rvv_pkg::*; import fpnew_pkg::*; import cc_pkg::*; #(
     parameter int                  unsigned NrMemPorts          = 1,
+    parameter bit                           DualVlsu            = 1'b0,
     parameter bit                           RegisterRsp         = 0,
     // Memory request (VLSU)
     parameter type                          spatz_mem_req_t     = logic,
@@ -41,12 +42,17 @@ module spatz import spatz_pkg::*; import rvv_pkg::*; import fpnew_pkg::*; import
     parameter fpu_implementation_t          FPUImplementation   = fpu_implementation_t'(0),
     /// Address width of the scalar FPU LSU request interface.
     parameter int                  unsigned AddrWidth           = 32,
+    parameter int                  unsigned TcdmAddrWidth       = 12,
+    parameter bit                           TCDMAliasEnable     = 1'b0,
+    parameter logic        [AddrWidth-1:0]  TCDMAliasStart      = '0,
     /// Enable external Direct Compute Access requests into the FPU lanes.
     parameter bit                           EnableDca           = 1'b0,
     // Derived parameters. DO NOT CHANGE!
     parameter int                  unsigned NumOutstandingLoads = 8,
     // Fence counter capacity = max concurrent outstanding memory ops
     localparam int                 unsigned VlsuFenceCnt        = NrMemPorts * NumOutstandingLoads,
+    localparam int                 unsigned NumVlsu             = DualVlsu ? 2 : 1,
+    localparam int                 unsigned VlsuIdWidth         = cc_pkg::idx_width(NumVlsu),
     localparam int                 unsigned BytesWidth          = $bits(vlen_t),
     localparam type                         dca_req_t           = `DCA_REQ_STRUCT(N_FPU*ELEN),
     localparam type                         dca_rsp_t           = `DCA_RSP_STRUCT(N_FPU*ELEN)
@@ -80,12 +86,17 @@ module spatz import spatz_pkg::*; import rvv_pkg::*; import fpnew_pkg::*; import
     output spatz_rsp_t                        rsp_o,
 `endif
     // Memory Request
-    output spatz_mem_req_t   [NrMemPorts-1:0] spatz_mem_req_o,
-    output logic             [NrMemPorts-1:0] spatz_mem_req_valid_o,
-    input  logic             [NrMemPorts-1:0] spatz_mem_req_ready_i,
-    output logic             [BytesWidth-1:0] spatz_mem_len_bytes_o,
-    output logic                              spatz_mem_contiguous_o,
-    input  spatz_mem_rsp_t   [NrMemPorts-1:0] spatz_mem_rsp_i,
+    input  logic             [AddrWidth-1:0]               tcdm_addr_base_i,
+    output spatz_mem_req_t   [NrMemPorts-1:0]              spatz_mem_req_o,
+    output logic             [NrMemPorts-1:0]              spatz_mem_req_valid_o,
+    input  logic             [NrMemPorts-1:0]              spatz_mem_req_ready_i,
+    output logic             [NumVlsu-1:0][BytesWidth-1:0] spatz_mem_len_bytes_o,
+    output logic             [NumVlsu-1:0]                 spatz_mem_contiguous_o,
+    output logic             [NumVlsu-1:0]                 spatz_mem_last_o,
+    output logic                                           axi_order_valid_o,
+    output logic             [VlsuIdWidth-1:0]             axi_order_id_o,
+    input  logic                                           axi_order_ready_i,
+    input  spatz_mem_rsp_t   [NrMemPorts-1:0]              spatz_mem_rsp_i,
     input  logic             [NrMemPorts-1:0] spatz_mem_rsp_valid_i,
     // Memory Finished
     output logic             [1:0]            spatz_mem_finished_o,
@@ -115,8 +126,13 @@ module spatz import spatz_pkg::*; import rvv_pkg::*; import fpnew_pkg::*; import
   ////////////////
 
   // Number of ports of the vector register file
-  localparam int unsigned NrWritePorts = 2 + NumVLSUInterfaces; // 1 for VFU and SLDU each and 1 for each VLSU
-  localparam int unsigned NrReadPorts  = 4 + 2*NumVLSUInterfaces; // 3 for VFU, 1 for SLDU and 2 for each VLSU interface
+`ifdef DOUBLE_BW
+  localparam int unsigned NumVlsuPorts = NumVLSUInterfaces;
+`else
+  localparam int unsigned NumVlsuPorts = DualVlsu ? 2 : 1;
+`endif
+  localparam int unsigned NrWritePorts = 2 + NumVlsuPorts;
+  localparam int unsigned NrReadPorts  = 4 + 2 * NumVlsuPorts;
 
   // FPU buffer size (need atleast depth of 2 to hide conflicts)
   localparam int unsigned FpuBufDepth = 4;
@@ -169,9 +185,9 @@ module spatz import spatz_pkg::*; import rvv_pkg::*; import fpnew_pkg::*; import
   vfu_rsp_t vfu_rsp, vfu_rsp_buf;
   logic     vfu_vxsat;
 
-  logic      vlsu_req_ready;
-  logic      vlsu_rsp_valid, vlsu_rsp_buf_valid;
-  vlsu_rsp_t vlsu_rsp, vlsu_rsp_buf;
+  logic                         vlsu_req_ready;
+  logic      [NumVlsu-1:0]      vlsu_rsp_valid, vlsu_rsp_buf_valid;
+  vlsu_rsp_t [NumVlsu-1:0]      vlsu_rsp, vlsu_rsp_buf;
 
   logic       vsldu_req_ready;
   logic       vsldu_rsp_valid;
@@ -230,12 +246,16 @@ module spatz import spatz_pkg::*; import rvv_pkg::*; import fpnew_pkg::*; import
   logic             resp_ready;
 
   // Did we finish a memory request?
-  logic fp_lsu_mem_finished;
-  logic fp_lsu_mem_str_finished;
-  logic spatz_mem_finished;
-  logic spatz_mem_str_finished;
-  assign spatz_mem_finished_o     = {spatz_mem_finished, fp_lsu_mem_finished};
-  assign spatz_mem_str_finished_o = {spatz_mem_str_finished, fp_lsu_mem_str_finished};
+  logic                 fp_lsu_mem_finished;
+  logic                 fp_lsu_mem_str_finished;
+  logic [NumVlsu-1:0]   spatz_mem_finished;
+  logic [NumVlsu-1:0]   spatz_mem_str_finished;
+  logic                 vlsu_nop_finished;
+  logic                 vlsu_nop_str_finished;
+  assign spatz_mem_finished_o     = {(|spatz_mem_finished) | vlsu_nop_finished,
+                                     fp_lsu_mem_finished};
+  assign spatz_mem_str_finished_o = {(|spatz_mem_str_finished) | vlsu_nop_str_finished,
+                                     fp_lsu_mem_str_finished};
   // Memory fence: exact busy from the controller (see `vlsu_insn_busy_o` port).
   logic vlsu_insn_busy;
   assign vlsu_insn_busy_o = vlsu_insn_busy;
@@ -408,7 +428,8 @@ module spatz import spatz_pkg::*; import rvv_pkg::*; import fpnew_pkg::*; import
       .spatz_issue_rsp_t  (spatz_issue_rsp_t   ),
       .spatz_rsp_t        (spatz_rsp_t         ),
       .AddrWidth          (AddrWidth           ),
-      .NumOutstandingLoads(NumOutstandingLoads )
+      .NumOutstandingLoads(NumOutstandingLoads ),
+      .NumVlsuRsp         (NumVlsu + 1         )  // +1 for nop
     ) i_fpu_sequencer (
       .clk_i                    ( clk_i                  ),
       .rst_ni                   ( rst_ni                 ),
@@ -440,8 +461,8 @@ module spatz import spatz_pkg::*; import rvv_pkg::*; import fpnew_pkg::*; import
       .fp_lsu_mem_finished_o    ( fp_lsu_mem_finished    ),
       .fp_lsu_mem_str_finished_o( fp_lsu_mem_str_finished),
       // Spatz VLSU side channel
-      .spatz_mem_finished_i     ( spatz_mem_finished     ),
-      .spatz_mem_str_finished_i ( spatz_mem_str_finished )
+      .spatz_mem_finished_i     ( {vlsu_nop_finished, spatz_mem_finished}         ),
+      .spatz_mem_str_finished_i ( {vlsu_nop_str_finished, spatz_mem_str_finished} )
     );
   end: gen_fpu_sequencer
 
@@ -488,7 +509,8 @@ module spatz import spatz_pkg::*; import rvv_pkg::*; import fpnew_pkg::*; import
   spatz_vrf #(
     .NrReadPorts (NrReadPorts ),
     .NrWritePorts(NrWritePorts),
-    .FpuBufDepth (FpuBufDepth )
+    .FpuBufDepth (FpuBufDepth ),
+    .DualVlsu    (DualVlsu    )
   ) i_vrf (
     .clk_i           (clk_i         ),
     .rst_ni          (rst_ni        ),
@@ -539,6 +561,7 @@ module spatz import spatz_pkg::*; import rvv_pkg::*; import fpnew_pkg::*; import
   spatz_controller #(
     .NrVregfilePorts  (NrReadPorts+NrWritePorts),
     .NrWritePorts     (NrWritePorts            ),
+    .DualVlsu         (DualVlsu                ),
     .RegisterRsp      (RegisterRsp             ),
     .spatz_issue_req_t(spatz_issue_req_t       ),
     .spatz_issue_rsp_t(spatz_issue_rsp_t       ),
@@ -589,7 +612,9 @@ module spatz import spatz_pkg::*; import rvv_pkg::*; import fpnew_pkg::*; import
     .sb_enable_i      ({sb_we_buf, sb_re}),
     .sb_enable_o      ({vrf_we, vrf_re}  ),
     // Memory fence
-    .vlsu_insn_busy_o  (vlsu_insn_busy     )
+    .vlsu_insn_busy_o       (vlsu_insn_busy       ),
+    .vlsu_nop_finished_o    (vlsu_nop_finished    ),
+    .vlsu_nop_str_finished_o(vlsu_nop_str_finished)
 `ifdef VENTAGLIO
     ,
     .sb_vtl_redirect_read_o  (vrf_vtl_redirect_read ),
@@ -789,6 +814,8 @@ module spatz import spatz_pkg::*; import rvv_pkg::*; import fpnew_pkg::*; import
   assign spatz_mem_len_bytes_o = '0;
   assign spatz_mem_contiguous_o = 1'b0;
   assign spatz_mem_last_o = '0;
+  assign axi_order_valid_o = 1'b0;
+  assign axi_order_id_o = '0;
 
   spatz_doublebw_vlsu #(
     .NrMemPorts      (NrMemPorts      ),
@@ -803,8 +830,8 @@ module spatz import spatz_pkg::*; import rvv_pkg::*; import fpnew_pkg::*; import
     .spatz_req_valid_i       (spatz_req_valid                                      ),
     .spatz_req_ready_o       (vlsu_req_ready                                       ),
     // Response
-    .vlsu_rsp_valid_o        (vlsu_rsp_valid                                       ),
-    .vlsu_rsp_o              (vlsu_rsp                                             ),
+    .vlsu_rsp_valid_o        (vlsu_rsp_valid[0]                                    ),
+    .vlsu_rsp_o              (vlsu_rsp[0]                                          ),
     .vlsu_buf_full_i         (vlsu_buf_full                                        ),
     .vlsu_buf_empty_i        (vlsu_buf_empty                                       ),
     // VRF
@@ -826,48 +853,109 @@ module spatz import spatz_pkg::*; import rvv_pkg::*; import fpnew_pkg::*; import
     .spatz_mem_req_ready_i   (spatz_mem_req_ready_i                                ),
     .spatz_mem_rsp_i         (spatz_mem_rsp_i                                      ),
     .spatz_mem_rsp_valid_i   (spatz_mem_rsp_valid_i                                ),
-    .spatz_mem_finished_o    (spatz_mem_finished                                   ),
-    .spatz_mem_str_finished_o(spatz_mem_str_finished                               )
+    .spatz_mem_finished_o    (spatz_mem_finished[0]                                ),
+    .spatz_mem_str_finished_o(spatz_mem_str_finished[0]                            )
   );
 `else
-  spatz_vlsu #(
-    .NrMemPorts      (NrMemPorts      ),
-    .spatz_mem_req_t (spatz_mem_req_t ),
-    .spatz_mem_rsp_t (spatz_mem_rsp_t )
-  ) i_vlsu (
-    .clk_i                   (clk_i                                                ),
-    .rst_ni                  (rst_ni                                               ),
-    .hart_id_i               (hart_id_i                                            ),
-    // Request
-    .spatz_req_i             (spatz_req                                            ),
-    .spatz_req_valid_i       (spatz_req_valid                                      ),
-    .spatz_req_ready_o       (vlsu_req_ready                                       ),
-    // Response
-    .vlsu_rsp_valid_o        (vlsu_rsp_valid                                       ),
-    .vlsu_rsp_o              (vlsu_rsp                                             ),
-    // VRF
-    .vrf_waddr_o             (vrf_waddr[VLSU_VD_WD]                                ),
-    .vrf_wdata_o             (vrf_wdata[VLSU_VD_WD]                                ),
-    .vrf_we_o                (sb_we[VLSU_VD_WD]                                    ),
-    .vrf_wbe_o               (vrf_wbe[VLSU_VD_WD]                                  ),
-    .vrf_wvalid_i            (vrf_wvalid[VLSU_VD_WD]                               ),
-    .vrf_raddr_o             ({vrf_raddr[VLSU_VS2_RD],  vrf_raddr[VLSU_VD_RD] }    ),
-    .vrf_re_o                ({sb_re[VLSU_VS2_RD],      sb_re[VLSU_VD_RD]     }    ),
-    .vrf_rdata_i             ({vrf_rdata[VLSU_VS2_RD],  vrf_rdata[VLSU_VD_RD] }    ),
-    .vrf_rvalid_i            ({vrf_rvalid[VLSU_VS2_RD], vrf_rvalid[VLSU_VD_RD]}    ),
-    .vrf_id_o                ({sb_id[SB_VLSU_VD_WD],    sb_id[VLSU_VS2_RD],    sb_id[VLSU_VD_RD]}),
-    // Interface Memory
-    .spatz_mem_req_o         (spatz_mem_req_o                                      ),
-    .spatz_mem_req_valid_o   (spatz_mem_req_valid_o                                ),
-    .spatz_mem_req_ready_i   (spatz_mem_req_ready_i                                ),
-    .spatz_mem_len_bytes_o   (spatz_mem_len_bytes_o                                ),
-    .spatz_mem_contiguous_o  (spatz_mem_contiguous_o                               ),
-    .spatz_mem_last_o        (spatz_mem_last_o                                     ),
-    .spatz_mem_rsp_i         (spatz_mem_rsp_i                                      ),
-    .spatz_mem_rsp_valid_i   (spatz_mem_rsp_valid_i                                ),
-    .spatz_mem_finished_o    (spatz_mem_finished                                   ),
-    .spatz_mem_str_finished_o(spatz_mem_str_finished                               )
-  );
+  if (DualVlsu) begin : gen_dual_vlsu
+    spatz_dual_vlsu #(
+      .NumVlsu          (NumVlsu        ),
+      .NrMemPorts       (NrMemPorts     ),
+      .AddrWidth        (AddrWidth      ),
+      .TcdmAddrWidth    (TcdmAddrWidth  ),
+      .TCDMAliasEnable  (TCDMAliasEnable),
+      .TCDMAliasStart   (TCDMAliasStart ),
+      .spatz_mem_req_t  (spatz_mem_req_t),
+      .spatz_mem_rsp_t  (spatz_mem_rsp_t)
+    ) i_vlsu (
+      .clk_i                   (clk_i                                                ),
+      .rst_ni                  (rst_ni                                               ),
+      .hart_id_i               (hart_id_i                                            ),
+      .tcdm_addr_base_i        (tcdm_addr_base_i                                     ),
+      // Request
+      .spatz_req_i             (spatz_req                                            ),
+      .spatz_req_valid_i       (spatz_req_valid                                      ),
+      .spatz_req_ready_o       (vlsu_req_ready                                       ),
+      // Response
+      .vlsu_rsp_valid_o        (vlsu_rsp_valid                                       ),
+      .vlsu_rsp_o              (vlsu_rsp                                             ),
+      // VRF
+      .vrf_waddr_o             ({vrf_waddr[VLSU_VD_WD1],  vrf_waddr[VLSU_VD_WD0]}   ),
+      .vrf_wdata_o             ({vrf_wdata[VLSU_VD_WD1],  vrf_wdata[VLSU_VD_WD0]}   ),
+      .vrf_we_o                ({sb_we[VLSU_VD_WD1],      sb_we[VLSU_VD_WD0]}       ),
+      .vrf_wbe_o               ({vrf_wbe[VLSU_VD_WD1],    vrf_wbe[VLSU_VD_WD0]}     ),
+      .vrf_wvalid_i            ({vrf_wvalid[VLSU_VD_WD1], vrf_wvalid[VLSU_VD_WD0]} ),
+      .vrf_id_o                ({sb_id[NrReadPorts + VLSU_VD_WD1],
+                                 sb_id[VLSU_VS2_RD1],    sb_id[VLSU_VD_RD1],
+                                 sb_id[NrReadPorts + VLSU_VD_WD0],
+                                 sb_id[VLSU_VS2_RD0],    sb_id[VLSU_VD_RD0]}        ),
+      .vrf_raddr_o             ({vrf_raddr[VLSU_VS2_RD1], vrf_raddr[VLSU_VD_RD1],
+                                 vrf_raddr[VLSU_VS2_RD0], vrf_raddr[VLSU_VD_RD0]}   ),
+      .vrf_re_o                ({sb_re[VLSU_VS2_RD1],     sb_re[VLSU_VD_RD1],
+                                 sb_re[VLSU_VS2_RD0],     sb_re[VLSU_VD_RD0]}       ),
+      .vrf_rdata_i             ({vrf_rdata[VLSU_VS2_RD1], vrf_rdata[VLSU_VD_RD1],
+                                 vrf_rdata[VLSU_VS2_RD0], vrf_rdata[VLSU_VD_RD0]}   ),
+      .vrf_rvalid_i            ({vrf_rvalid[VLSU_VS2_RD1], vrf_rvalid[VLSU_VD_RD1],
+                                 vrf_rvalid[VLSU_VS2_RD0], vrf_rvalid[VLSU_VD_RD0]} ),
+      // Interface Memory
+      .spatz_mem_req_o         (spatz_mem_req_o                                      ),
+      .spatz_mem_req_valid_o   (spatz_mem_req_valid_o                                ),
+      .spatz_mem_req_ready_i   (spatz_mem_req_ready_i                                ),
+      .spatz_mem_len_bytes_o   (spatz_mem_len_bytes_o                                ),
+      .spatz_mem_contiguous_o  (spatz_mem_contiguous_o                               ),
+      .spatz_mem_last_o        (spatz_mem_last_o                                     ),
+      .spatz_mem_rsp_i         (spatz_mem_rsp_i                                      ),
+      .spatz_mem_rsp_valid_i   (spatz_mem_rsp_valid_i                                ),
+      .spatz_mem_finished_o    (spatz_mem_finished                                   ),
+      .spatz_mem_str_finished_o(spatz_mem_str_finished                               ),
+      .axi_order_valid_o       (axi_order_valid_o                                    ),
+      .axi_order_id_o          (axi_order_id_o                                       ),
+      .axi_order_ready_i       (axi_order_ready_i                                    )
+    );
+  end else begin : gen_single_vlsu
+    assign axi_order_valid_o = 1'b0;
+    assign axi_order_id_o    = '0;
+
+    spatz_vlsu #(
+      .NrMemPorts      (NrMemPorts      ),
+      .spatz_mem_req_t (spatz_mem_req_t ),
+      .spatz_mem_rsp_t (spatz_mem_rsp_t )
+    ) i_vlsu (
+      .clk_i                   (clk_i                                                ),
+      .rst_ni                  (rst_ni                                               ),
+      .hart_id_i               (hart_id_i                                            ),
+      // Request
+      .spatz_req_i             (spatz_req                                            ),
+      .spatz_req_valid_i       (spatz_req_valid                                      ),
+      .spatz_req_ready_o       (vlsu_req_ready                                       ),
+      // Response
+      .vlsu_rsp_valid_o        (vlsu_rsp_valid[0]                                    ),
+      .vlsu_rsp_o              (vlsu_rsp[0]                                          ),
+      // VRF
+      .vrf_waddr_o             (vrf_waddr[VLSU_VD_WD0]                               ),
+      .vrf_wdata_o             (vrf_wdata[VLSU_VD_WD0]                               ),
+      .vrf_we_o                (sb_we[VLSU_VD_WD0]                                   ),
+      .vrf_wbe_o               (vrf_wbe[VLSU_VD_WD0]                                 ),
+      .vrf_wvalid_i            (vrf_wvalid[VLSU_VD_WD0]                              ),
+      .vrf_raddr_o             ({vrf_raddr[VLSU_VS2_RD0],  vrf_raddr[VLSU_VD_RD0] }  ),
+      .vrf_re_o                ({sb_re[VLSU_VS2_RD0],      sb_re[VLSU_VD_RD0]     }  ),
+      .vrf_rdata_i             ({vrf_rdata[VLSU_VS2_RD0],  vrf_rdata[VLSU_VD_RD0] }  ),
+      .vrf_rvalid_i            ({vrf_rvalid[VLSU_VS2_RD0], vrf_rvalid[VLSU_VD_RD0]}  ),
+      .vrf_id_o                ({sb_id[NrReadPorts + VLSU_VD_WD0],
+                                 sb_id[VLSU_VS2_RD0], sb_id[VLSU_VD_RD0]}            ),
+      // Interface Memory
+      .spatz_mem_req_o         (spatz_mem_req_o                                      ),
+      .spatz_mem_req_valid_o   (spatz_mem_req_valid_o                                ),
+      .spatz_mem_req_ready_i   (spatz_mem_req_ready_i                                ),
+      .spatz_mem_len_bytes_o   (spatz_mem_len_bytes_o[0]                             ),
+      .spatz_mem_contiguous_o  (spatz_mem_contiguous_o[0]                            ),
+      .spatz_mem_last_o        (spatz_mem_last_o[0]                                  ),
+      .spatz_mem_rsp_i         (spatz_mem_rsp_i                                      ),
+      .spatz_mem_rsp_valid_i   (spatz_mem_rsp_valid_i                                ),
+      .spatz_mem_finished_o    (spatz_mem_finished[0]                                ),
+      .spatz_mem_str_finished_o(spatz_mem_str_finished[0]                            )
+    );
+  end
 `endif
 
   /////////////////

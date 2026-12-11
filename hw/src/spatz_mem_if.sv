@@ -140,9 +140,20 @@ module spatz_mem_if #(
   vlsu_id_t req_owner, rsp_owner, axi_rsp_owner;
   logic rsp_owner_valid, rsp_owner_ready;
 
-  spatz_join_req_t [NrPorts-1:0] spatz_join_slv_req;
-  spatz_join_rsp_t [NrPorts-1:0] spatz_join_slv_rsp;
+  spatz_join_req_t [   NrPorts-1:0] spatz_join_slv_req;
+  spatz_join_rsp_t [   NrPorts-1:0] spatz_join_slv_rsp;
 
+  spatz_req_chan_t [   NrPorts-1:0] lane_chan;
+  logic            [   NrPorts-1:0] lane_mask;
+  logic            [BytesWidth-1:0] head_len_bytes;
+  logic                             head_contiguous;
+  logic                             head_last;
+
+  assign lane_chan = axi_req_mux_data[NrPorts*RequestChannelWidthBits-1:0];
+  assign lane_mask = axi_req_mux_data[NrPorts*RequestChannelWidthBits+:NrPorts];
+  assign head_contiguous = axi_req_mux_data[NrPorts*RequestChannelWidthBits+NrPorts];
+  assign head_last = axi_req_mux_data[NrPorts*RequestChannelWidthBits+NrPorts+1];
+  assign head_len_bytes = axi_req_mux_data[NrPorts*RequestChannelWidthBits+NrPorts+2+:BytesWidth];
   //////////////////////////////////////////////
   // Per-VLSU TCDM passthrough and AXI FIFO
   //////////////////////////////////////////////
@@ -349,17 +360,6 @@ module spatz_mem_if #(
     end
   end
 
-  spatz_req_chan_t [   NrPorts-1:0] lane_chan;
-  logic            [   NrPorts-1:0] lane_mask;
-  logic            [BytesWidth-1:0] head_len_bytes;
-  logic                             head_contiguous;
-  logic                             head_last;
-
-  assign lane_chan = axi_req_mux_data[NrPorts*RequestChannelWidthBits-1:0];
-  assign lane_mask = axi_req_mux_data[NrPorts*RequestChannelWidthBits+:NrPorts];
-  assign head_contiguous = axi_req_mux_data[NrPorts*RequestChannelWidthBits+NrPorts];
-  assign head_last = axi_req_mux_data[NrPorts*RequestChannelWidthBits+NrPorts+1];
-  assign head_len_bytes = axi_req_mux_data[NrPorts*RequestChannelWidthBits+NrPorts+2+:BytesWidth];
   for (genvar p = 0; p < NrPorts; p++) begin : gen_join_slv
     assign spatz_join_slv_req[p] = '{q: lane_chan[p], q_valid: axi_req_mux_valid && lane_mask[p]};
   end

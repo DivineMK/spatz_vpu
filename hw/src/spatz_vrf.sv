@@ -12,7 +12,8 @@ module spatz_vrf
   #(
     parameter int unsigned NrReadPorts  = 5,
     parameter int unsigned NrWritePorts = 3,
-    parameter int unsigned FpuBufDepth  = 4
+    parameter int unsigned FpuBufDepth  = 4,
+    parameter bit          DualVlsu     = 1'b0
   ) (
     input  logic                         clk_i,
     input  logic                         rst_ni,
@@ -122,6 +123,100 @@ module spatz_vrf
     end
   end: gen_write_request
 
+  if (DualVlsu) begin : gen_dual_wr
+    // Round-robin tie-breaker when both VLSU interfaces target the same bank.
+    logic vlsu_wr_rr_d, vlsu_wr_rr_q;
+    logic vlsu_wr_conflict;
+    `FF(vlsu_wr_rr_q, vlsu_wr_rr_d, 1'b0)
+
+    always_comb begin : proc_write
+      waddr            = '0;
+      wdata            = '0;
+      we               = '0;
+      wbe              = '0;
+      wvalid_o         = '0;
+      vlsu_wr_conflict = 1'b0;
+
+      // For each bank, we have a priority based access scheme. First priority always has the VFU,
+      // second priority has the LSU, and third priority has the slide unit.
+      for (int unsigned bank = 0; bank < NrVRFBanks; bank++) begin
+        automatic int unsigned vlsu_p0 = vlsu_wr_rr_q ? VLSU_VD_WD1 : VLSU_VD_WD0;
+        automatic int unsigned vlsu_p1 = vlsu_wr_rr_q ? VLSU_VD_WD0 : VLSU_VD_WD1;
+`ifdef BUF_FPU
+        automatic logic write_request_vlsu =
+            write_request[bank][VLSU_VD_WD0] | write_request[bank][VLSU_VD_WD1];
+        w_vlsu_vfu_conflict[bank] = write_request_vlsu & write_request[bank][VFU_VD_WD];
+        // Prioritize VFU when VFU buffer usage is high
+        // Otherwise VLSU gets the priority
+        w_vfu[bank] = w_vlsu_vfu_conflict[bank] && (fpu_buf_usage_i >= (FpuBufDepth-2));
+`else
+        // If no buffering is done, prioritize VFU always
+        w_vfu[bank] = 1'b1;
+`endif
+        if (write_request[bank][VLSU_VD_WD0] && write_request[bank][VLSU_VD_WD1]) begin
+          vlsu_wr_conflict = 1'b1;
+        end
+
+        if (~w_vfu[bank]) begin
+          // Prioritize VLSU interfaces
+          if (write_request[bank][vlsu_p0]) begin
+            waddr[bank]       = f_vreg(waddr_i[vlsu_p0]);
+            wdata[bank]       = wdata_i[vlsu_p0];
+            we[bank]          = 1'b1;
+            wbe[bank]         = wbe_i[vlsu_p0];
+            wvalid_o[vlsu_p0] = 1'b1;
+          end else if (write_request[bank][vlsu_p1]) begin
+            waddr[bank]       = f_vreg(waddr_i[vlsu_p1]);
+            wdata[bank]       = wdata_i[vlsu_p1];
+            we[bank]          = 1'b1;
+            wbe[bank]         = wbe_i[vlsu_p1];
+            wvalid_o[vlsu_p1] = 1'b1;
+          end else if (write_request[bank][VFU_VD_WD]) begin
+            waddr[bank]         = f_vreg(waddr_i[VFU_VD_WD]);
+            wdata[bank]         = wdata_i[VFU_VD_WD];
+            we[bank]            = 1'b1;
+            wbe[bank]           = wbe_i[VFU_VD_WD];
+            wvalid_o[VFU_VD_WD] = 1'b1;
+          end else if (write_request[bank][VSLDU_VD_WD]) begin
+            waddr[bank]           = f_vreg(waddr_i[VSLDU_VD_WD]);
+            wdata[bank]           = wdata_i[VSLDU_VD_WD];
+            we[bank]              = 1'b1;
+            wbe[bank]             = wbe_i[VSLDU_VD_WD];
+            wvalid_o[VSLDU_VD_WD] = 1'b1;
+          end
+        end else begin
+          // Prioritize VFU
+          if (write_request[bank][VFU_VD_WD]) begin
+            waddr[bank]         = f_vreg(waddr_i[VFU_VD_WD]);
+            wdata[bank]         = wdata_i[VFU_VD_WD];
+            we[bank]            = 1'b1;
+            wbe[bank]           = wbe_i[VFU_VD_WD];
+            wvalid_o[VFU_VD_WD] = 1'b1;
+          end else if (write_request[bank][vlsu_p0]) begin
+            waddr[bank]       = f_vreg(waddr_i[vlsu_p0]);
+            wdata[bank]       = wdata_i[vlsu_p0];
+            we[bank]          = 1'b1;
+            wbe[bank]         = wbe_i[vlsu_p0];
+            wvalid_o[vlsu_p0] = 1'b1;
+          end else if (write_request[bank][vlsu_p1]) begin
+            waddr[bank]       = f_vreg(waddr_i[vlsu_p1]);
+            wdata[bank]       = wdata_i[vlsu_p1];
+            we[bank]          = 1'b1;
+            wbe[bank]         = wbe_i[vlsu_p1];
+            wvalid_o[vlsu_p1] = 1'b1;
+          end else if (write_request[bank][VSLDU_VD_WD]) begin
+            waddr[bank]           = f_vreg(waddr_i[VSLDU_VD_WD]);
+            wdata[bank]           = wdata_i[VSLDU_VD_WD];
+            we[bank]              = 1'b1;
+            wbe[bank]             = wbe_i[VSLDU_VD_WD];
+            wvalid_o[VSLDU_VD_WD] = 1'b1;
+          end
+        end
+      end
+
+      vlsu_wr_rr_d = vlsu_wr_conflict ? ~vlsu_wr_rr_q : vlsu_wr_rr_q;
+    end
+  end else begin : gen_single_wr
   always_comb begin : proc_write
     waddr    = '0;
     wdata    = '0;
@@ -275,6 +370,7 @@ module spatz_vrf
 `endif
     end
   end
+  end : gen_single_wr
 
   //////////////////
   // Read Mapping //
@@ -293,6 +389,56 @@ module spatz_vrf
     end
   end: gen_read_request
 
+  if (DualVlsu) begin : gen_dual_rd
+    always_comb begin : proc_read
+      raddr    = '0;
+      rvalid_o = '0;
+      rdata_o  = 'x;
+
+      for (int unsigned bank = 0; bank < NrVRFBanks; bank++) begin
+        // Bank read port 0 - Priority: VFU (2) -> VLSU0 (vd/v0_lo)
+        if (read_request[bank][VFU_VS2_RD]) begin
+          raddr[bank][0]       = f_vreg(raddr_i[VFU_VS2_RD]);
+          rdata_o[VFU_VS2_RD]  = rdata[bank][0];
+          rvalid_o[VFU_VS2_RD] = 1'b1;
+        end else if (read_request[bank][VLSU_VD_RD0]) begin
+          raddr[bank][0]       = f_vreg(raddr_i[VLSU_VD_RD0]);
+          rdata_o[VLSU_VD_RD0]  = rdata[bank][0];
+          rvalid_o[VLSU_VD_RD0] = 1'b1;
+        end
+
+        // Bank read port 1 - Priority: VFU (1) -> VLSU1 (vd/v0_lo) -> VSLDU
+        if (read_request[bank][VFU_VS1_RD]) begin
+          raddr[bank][1]       = f_vreg(raddr_i[VFU_VS1_RD]);
+          rdata_o[VFU_VS1_RD]  = rdata[bank][1];
+          rvalid_o[VFU_VS1_RD] = 1'b1;
+        end else if (read_request[bank][VLSU_VD_RD1]) begin
+          raddr[bank][1]          = f_vreg(raddr_i[VLSU_VD_RD1]);
+          rdata_o[VLSU_VD_RD1]  = rdata[bank][1];
+          rvalid_o[VLSU_VD_RD1] = 1'b1;
+        end else if (read_request[bank][VSLDU_VS2_RD]) begin
+          raddr[bank][1]         = f_vreg(raddr_i[VSLDU_VS2_RD]);
+          rdata_o[VSLDU_VS2_RD]  = rdata[bank][1];
+          rvalid_o[VSLDU_VS2_RD] = 1'b1;
+        end
+
+        // Bank read port 2 - Priority: VFU (D) -> VLSU0 (vs2/v0_hi) -> VLSU1 (vs2/v0_hi)
+        if (read_request[bank][VFU_VD_RD]) begin
+          raddr[bank][2]      = f_vreg(raddr_i[VFU_VD_RD]);
+          rdata_o[VFU_VD_RD]  = rdata[bank][2];
+          rvalid_o[VFU_VD_RD] = 1'b1;
+        end else if (read_request[bank][VLSU_VS2_RD0]) begin
+          raddr[bank][2]       = f_vreg(raddr_i[VLSU_VS2_RD0]);
+          rdata_o[VLSU_VS2_RD0]  = rdata[bank][2];
+          rvalid_o[VLSU_VS2_RD0] = 1'b1;
+        end else if (read_request[bank][VLSU_VS2_RD1]) begin
+          raddr[bank][2]           = f_vreg(raddr_i[VLSU_VS2_RD1]);
+          rdata_o[VLSU_VS2_RD1]  = rdata[bank][2];
+          rvalid_o[VLSU_VS2_RD1] = 1'b1;
+        end
+      end
+    end
+  end else begin : gen_single_rd
   always_comb begin : proc_read
     raddr    = '0;
     rvalid_o = '0;
@@ -410,6 +556,7 @@ module spatz_vrf
 `endif
     end
   end
+  end : gen_single_rd
 
   ////////////////
   // VREG Banks //
@@ -453,5 +600,8 @@ module spatz_vrf
 
   if (NrReadPorts / NrReadPortsPerBank > NrVRFBanks)
     $error("[spatz_vrf] The number of vregfile banks needs to be increased to handle the number of read ports.");
+
+  if (DualVlsu && (NrWritePorts < 4 || NrReadPorts < 8))
+    $error("[spatz_vrf] DualVlsu requires at least 4 write ports and 8 read ports.");
 
 endmodule : spatz_vrf

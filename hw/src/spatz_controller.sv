@@ -20,12 +20,14 @@ module spatz_controller
     parameter int  unsigned NrVregfilePorts   = 1,
     parameter int  unsigned NrWritePorts      = 1,
     parameter int  unsigned VlsuFenceCnt      = 3,
+    parameter bit           DualVlsu          = 1'b0,
     parameter bit           RegisterRsp       = 0,
     parameter type          spatz_issue_req_t = logic,
     parameter type          spatz_issue_rsp_t = logic,
     parameter type          spatz_rsp_t       = logic,
     // implicit setting
-    parameter int  unsigned NrReadPorts      = NrVregfilePorts - NrWritePorts
+    parameter int  unsigned NrReadPorts       = NrVregfilePorts - NrWritePorts,
+    localparam int unsigned NumVlsuRsp        = DualVlsu ? 2 : 1
   ) (
     input  logic                                   clk_i,
     input  logic                                   rst_ni,
@@ -39,7 +41,7 @@ module spatz_controller
     output spatz_rsp_t                             rsp_o,
 
     // Memory fence support
-    input  logic                                   vlsu_mem_finished_i,
+    input  logic [NumVlsuRsp-1:0]                  vlsu_mem_finished_i,
     // Stall while memory operations issued by the controller are unfinished.
     output logic                                   vlsu_insn_busy_o,
     output logic                                   vlsu_nop_finished_o,
@@ -59,8 +61,8 @@ module spatz_controller
     input  logic                                   vfu_vxsat_i,
     // VLSU
     input  logic                                   vlsu_req_ready_i,
-    input  logic                                   vlsu_rsp_valid_i,
-    input  vlsu_rsp_t                              vlsu_rsp_i,
+    input  logic [NumVlsuRsp-1:0]                  vlsu_rsp_valid_i,
+    input  vlsu_rsp_t [NumVlsuRsp-1:0]             vlsu_rsp_i,
     // VSLDU
     input  logic                                   vsldu_req_ready_i,
     input  logic                                   vsldu_rsp_valid_i,
@@ -281,10 +283,20 @@ module spatz_controller
       && !decoder_rsp.instr_illegal;
 
   localparam int unsigned VlsuFenceCntWidth = $clog2(VlsuFenceCnt + 1);
+  localparam int unsigned VlsuFinCntWidth   = $clog2(NumVlsuRsp + 1);
   logic [VlsuFenceCntWidth-1:0] fence_cnt_d, fence_cnt_q;
+  logic [VlsuFinCntWidth-1:0]   vlsu_mem_fin_cnt;
+
+  cc_popcount #(
+    .InputWidth (NumVlsuRsp)
+  ) i_vlsu_fin_popcount (
+    .data_i     (vlsu_mem_finished_i),
+    .popcount_o (vlsu_mem_fin_cnt   )
+  );
+
   always_comb begin
     fence_cnt_d = fence_cnt_q + VlsuFenceCntWidth'(vlsu_mem_issue) -
-        VlsuFenceCntWidth'(vlsu_mem_finished_i) - VlsuFenceCntWidth'(lsu_nop_retire);
+        VlsuFenceCntWidth'(vlsu_mem_fin_cnt) - VlsuFenceCntWidth'(lsu_nop_retire);
   end
   `FF(fence_cnt_q, fence_cnt_d, '0)
 
@@ -628,29 +640,31 @@ module spatz_controller
       for (int unsigned insn = 0; insn < NrParallelInstructions; insn++)
         scoreboard_d[insn].deps[vfu_rsp_i.id] = 1'b0;
     end
-    if (vlsu_rsp_valid_i) begin
-      for (int unsigned vreg = 0; vreg < NRVREG; vreg++) begin
-        read_table_d[vreg][vlsu_rsp_i.id] = 1'b0;
-        if (write_table_q[vreg].id == vlsu_rsp_i.id && write_table_q[vreg].valid)
-          write_table_d[vreg] = '0;
-      end
-      scoreboard_d[vlsu_rsp_i.id]             = '0;
-      narrow_wide_d[vlsu_rsp_i.id]            = 1'b0;
-      seg_writer_d[vlsu_rsp_i.id]             = 1'b0;
-      wrote_result_narrowing_d[vlsu_rsp_i.id] = 1'b0;
+    for (int unsigned fu = 0; fu < NumVlsuRsp; fu++) begin
+      if (vlsu_rsp_valid_i[fu]) begin
+        for (int unsigned vreg = 0; vreg < NRVREG; vreg++) begin
+          read_table_d[vreg][vlsu_rsp_i[fu].id] = 1'b0;
+          if (write_table_q[vreg].id == vlsu_rsp_i[fu].id && write_table_q[vreg].valid)
+            write_table_d[vreg] = '0;
+        end
+        scoreboard_d[vlsu_rsp_i[fu].id]             = '0;
+        narrow_wide_d[vlsu_rsp_i[fu].id]            = 1'b0;
+        seg_writer_d[vlsu_rsp_i[fu].id]             = 1'b0;
+        wrote_result_narrowing_d[vlsu_rsp_i[fu].id] = 1'b0;
 `ifdef VENTAGLIO
-      vtl_table_d[vlsu_rsp_i.id]              = '0;
+        vtl_table_d[vlsu_rsp_i[fu].id]              = '0;
 `endif
 `ifdef DOUBLE_BW
-      narrow_d[vlsu_rsp_i.id]                 = 1'b0;
-      wrote_result_d[0][vlsu_rsp_i.id]        = 1'b0;
-      wrote_result_d[1][vlsu_rsp_i.id]        = 1'b0;
-      done_result_d[0][vlsu_rsp_i.id]         = 1'b0;
-      done_result_d[1][vlsu_rsp_i.id]         = 1'b0;
-      vl_cnt_d[vlsu_rsp_i.id]                 = '0;
+        narrow_d[vlsu_rsp_i[fu].id]                 = 1'b0;
+        wrote_result_d[0][vlsu_rsp_i[fu].id]        = 1'b0;
+        wrote_result_d[1][vlsu_rsp_i[fu].id]        = 1'b0;
+        done_result_d[0][vlsu_rsp_i[fu].id]         = 1'b0;
+        done_result_d[1][vlsu_rsp_i[fu].id]         = 1'b0;
+        vl_cnt_d[vlsu_rsp_i[fu].id]                 = '0;
 `endif
-      for (int unsigned insn = 0; insn < NrParallelInstructions; insn++)
-        scoreboard_d[insn].deps[vlsu_rsp_i.id] = 1'b0;
+        for (int unsigned insn = 0; insn < NrParallelInstructions; insn++)
+          scoreboard_d[insn].deps[vlsu_rsp_i[fu].id] = 1'b0;
+      end
     end
     if (vsldu_rsp_valid_i) begin
       for (int unsigned vreg = 0; vreg < NRVREG; vreg++) begin
@@ -1015,8 +1029,10 @@ module spatz_controller
     if (vfu_rsp_valid_i) begin
       running_insn_d[vfu_rsp_i.id] = 1'b0;
     end
-    if (vlsu_rsp_valid_i) begin
-      running_insn_d[vlsu_rsp_i.id] = 1'b0;
+    for (int unsigned fu = 0; fu < NumVlsuRsp; fu++) begin
+      if (vlsu_rsp_valid_i[fu]) begin
+        running_insn_d[vlsu_rsp_i[fu].id] = 1'b0;
+      end
     end
     if (vsldu_rsp_valid_i) begin
       running_insn_d[vsldu_rsp_i.id] = 1'b0;

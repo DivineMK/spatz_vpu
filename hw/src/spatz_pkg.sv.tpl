@@ -98,11 +98,15 @@ package spatz_pkg;
   // slots (vfx, vlx32, vventclr can stack with regular vector ops) so the
   // scoreboard is widened to 8 when VENTAGLIO is defined; otherwise stays
   // at the upstream default of 4.
+% if cfg['dual_vlsu']:
+  localparam int unsigned NrParallelInstructions = 8;
+% else :
 `ifdef VENTAGLIO
   localparam int unsigned NrParallelInstructions = 8;
 `else
   localparam int unsigned NrParallelInstructions = 4;
 `endif
+% endif
 
   localparam bit divsqrt_is_shared = ${cfg['divsqrt_is_shared']};
 

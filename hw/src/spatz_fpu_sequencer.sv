@@ -24,6 +24,7 @@ module spatz_fpu_sequencer
     parameter int unsigned AddrWidth           = 32,
     parameter int unsigned DataWidth           = FLEN,
     parameter int unsigned NumOutstandingLoads = 1,
+    parameter int unsigned NumVlsuRsp          = 1,
     localparam int unsigned IdWidth = cc_pkg::idx_width(NumOutstandingLoads)
   ) (
     input  logic             clk_i,
@@ -56,8 +57,8 @@ module spatz_fpu_sequencer
     output logic             fp_lsu_mem_finished_o,
     output logic             fp_lsu_mem_str_finished_o,
     // Spatz VLSU side channel
-    input  logic             spatz_mem_finished_i,
-    input  logic             spatz_mem_str_finished_i
+    input  logic [NumVlsuRsp-1:0] spatz_mem_finished_i,
+    input  logic [NumVlsuRsp-1:0] spatz_mem_str_finished_i
   );
 
 `include "common_cells/registers.svh"
@@ -678,13 +679,17 @@ module spatz_fpu_sequencer
 
     if ((is_vector_load || is_vector_store) && issue_ready_i && issue_valid_o)
       acc_mem_cnt_d += 1;
-    if (spatz_mem_finished_i)
-      acc_mem_cnt_d -= 1;
+    for (int unsigned i = 0; i < NumVlsuRsp; i++) begin
+      if (spatz_mem_finished_i[i])
+        acc_mem_cnt_d -= 1;
+    end
 
     if (is_vector_store && issue_ready_i && issue_valid_o)
       acc_mem_str_cnt_d += 1;
-    if (spatz_mem_finished_i && spatz_mem_str_finished_i)
-      acc_mem_str_cnt_d -= 1;
+    for (int unsigned i = 0; i < NumVlsuRsp; i++) begin
+      if (spatz_mem_finished_i[i] && spatz_mem_str_finished_i[i])
+        acc_mem_str_cnt_d -= 1;
+    end
   end
 
   ////////////
