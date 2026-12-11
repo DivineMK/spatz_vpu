@@ -422,53 +422,37 @@ package spatz_pkg;
   // VRF/SB Ports //
   //////////////////
 
-  typedef enum logic [idx_width(4 + 2 * ${int(cfg['spatz_nports'] / cfg['n_fpu'])}):0] {
+  typedef enum logic [idx_width(8):0] {
     VFU_VS2_RD,
     VFU_VS1_RD,
     VFU_VD_RD,
-% if cfg['double_bw']:
+    VSLDU_VS2_RD,
     VLSU_VD_RD0,
     VLSU_VS2_RD0,
     VLSU_VD_RD1,
-    VLSU_VS2_RD1,
-%else:
-    VLSU_VS2_RD,
-    VLSU_VD_RD,
-%endif
-    VSLDU_VS2_RD
+    VLSU_VS2_RD1
   } vreg_port_rd_e;
 
-  typedef enum logic [idx_width(2 + ${int(cfg['spatz_nports'] / cfg['n_fpu'])}):0] {
+  typedef enum logic [idx_width(4):0] {
     VFU_VD_WD,
-% if cfg['double_bw']:
-    VLSU_VD_WD[${int(cfg['spatz_nports'] / cfg['n_fpu'])}],
-%else:
-    VLSU_VD_WD,
-%endif
-    VSLDU_VD_WD
+    VSLDU_VD_WD,
+    VLSU_VD_WD0,
+    VLSU_VD_WD1
   } vreg_port_wd_e;
 
-  typedef enum logic [idx_width(6 + 3 * ${int(cfg['spatz_nports'] / cfg['n_fpu'])}):0] {
+  typedef enum logic [idx_width(12):0] {
     SB_VFU_VS2_RD,
     SB_VFU_VS1_RD,
     SB_VFU_VD_RD,
-% if cfg['double_bw']:
+    SB_VSLDU_VS2_RD,
     SB_VLSU_VD_RD0,
     SB_VLSU_VS2_RD0,
     SB_VLSU_VD_RD1,
     SB_VLSU_VS2_RD1,
-%else:
-    SB_VLSU_VS2_RD,
-    SB_VLSU_VD_RD,
-%endif
-    SB_VSLDU_VS2_RD,
     SB_VFU_VD_WD,
-% if cfg['double_bw']:
-    SB_VLSU_VD_WD[${int(cfg['spatz_nports'] / cfg['n_fpu'])}],
-%else:
-    SB_VLSU_VD_WD,
-%endif
-    SB_VSLDU_VD_WD
+    SB_VSLDU_VD_WD,
+    SB_VLSU_VD_WD0,
+    SB_VLSU_VD_WD1
   } sb_port_e;
 
   /////////////////////////

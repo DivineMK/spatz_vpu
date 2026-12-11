@@ -631,7 +631,7 @@ module spatz import spatz_pkg::*; import rvv_pkg::*; import fpnew_pkg::*; import
     .data_i     ({vrf_wdata[VFU_VD_WD],
                   vrf_waddr[VFU_VD_WD],
                   vrf_wbe  [VFU_VD_WD],
-                  sb_id [SB_VFU_VD_WD],
+                  sb_id[NrReadPorts + VFU_VD_WD],
                   vfu_rsp,
                   vfu_rsp_valid}         ),
     .push_i     (vfu_buf_push            ),
@@ -695,7 +695,7 @@ module spatz import spatz_pkg::*; import rvv_pkg::*; import fpnew_pkg::*; import
       vrf_wdata_buf[VFU_VD_WD] = vfu_buf_data.wdata;
       vrf_waddr_buf[VFU_VD_WD] = vfu_buf_data.waddr;
       vrf_wbe_buf  [VFU_VD_WD] = vfu_buf_data.wbe;
-      sb_buf_id    [SB_VFU_VD_WD] = vfu_buf_data.wid;
+      sb_buf_id    [NrReadPorts+VFU_VD_WD] = vfu_buf_data.wid;
       vfu_rsp_buf = vfu_buf_data.rsp;
       vfu_rsp_buf_valid = vfu_buf_data.rsp_valid & vrf_wvalid[VFU_VD_WD];
     end else begin
@@ -771,7 +771,7 @@ module spatz import spatz_pkg::*; import rvv_pkg::*; import fpnew_pkg::*; import
     .vrf_re_o         (sb_re[VFU_VD_RD:VFU_VS2_RD]                             ),
     .vrf_rdata_i      (vrf_rdata[VFU_VD_RD:VFU_VS2_RD]                         ),
     .vrf_rvalid_i     (vrf_rvalid[VFU_VD_RD:VFU_VS2_RD]                        ),
-    .vrf_id_o         ({sb_id[SB_VFU_VD_WD], sb_id[SB_VFU_VD_RD:SB_VFU_VS2_RD]}),
+    .vrf_id_o         ({sb_id[NrReadPorts+VFU_VD_WD], sb_id[SB_VFU_VD_RD:SB_VFU_VS2_RD]}),
     // FPU side-channel
     .fpu_status_o     (fpu_status_o                                            ),
     // DCA
@@ -904,22 +904,22 @@ module spatz import spatz_pkg::*; import rvv_pkg::*; import fpnew_pkg::*; import
     vrf_wbe[VSLDU_VD_WD]   = '0;
     mst_vtl_wvalid         = '0;
     mst_vsldu_wvalid       = '0;
-    sb_id[SB_VSLDU_VD_WD]  = '0;
+    sb_id[NrReadPorts+VSLDU_VD_WD]  = '0;
     // VTL issues write requests with priority
     if (mst_vtl_we) begin
-      vrf_waddr[VSLDU_VD_WD] = mst_vtl_waddr;
-      vrf_wdata[VSLDU_VD_WD] = mst_vtl_wdata;
-      sb_we[VSLDU_VD_WD]     = 1'b1;
-      vrf_wbe[VSLDU_VD_WD]   = mst_vtl_wbe;
-      mst_vtl_wvalid         = vrf_wvalid[VSLDU_VD_WD];
-      sb_id[SB_VSLDU_VD_WD]  = mst_vtl_wid;
+      vrf_waddr[VSLDU_VD_WD]           = mst_vtl_waddr;
+      vrf_wdata[VSLDU_VD_WD]           = mst_vtl_wdata;
+      sb_we[VSLDU_VD_WD]               = 1'b1;
+      vrf_wbe[VSLDU_VD_WD]             = mst_vtl_wbe;
+      mst_vtl_wvalid                   = vrf_wvalid[VSLDU_VD_WD];
+      sb_id[NrReadPorts + VSLDU_VD_WD] = mst_vtl_wid;
     end else if (mst_vsldu_we) begin
-      vrf_waddr[VSLDU_VD_WD] = mst_vsldu_waddr;
-      vrf_wdata[VSLDU_VD_WD] = mst_vsldu_wdata;
-      sb_we[VSLDU_VD_WD]     = 1'b1;
-      vrf_wbe[VSLDU_VD_WD]   = mst_vsldu_wbe;
-      mst_vsldu_wvalid       = vrf_wvalid[VSLDU_VD_WD];
-      sb_id[SB_VSLDU_VD_WD]  = mst_vsldu_wid;
+      vrf_waddr[VSLDU_VD_WD]           = mst_vsldu_waddr;
+      vrf_wdata[VSLDU_VD_WD]           = mst_vsldu_wdata;
+      sb_we[VSLDU_VD_WD]               = 1'b1;
+      vrf_wbe[VSLDU_VD_WD]             = mst_vsldu_wbe;
+      mst_vsldu_wvalid                 = vrf_wvalid[VSLDU_VD_WD];
+      sb_id[NrReadPorts + VSLDU_VD_WD] = mst_vsldu_wid;
     end
   end
 
@@ -1042,7 +1042,7 @@ module spatz import spatz_pkg::*; import rvv_pkg::*; import fpnew_pkg::*; import
     .vrf_re_o         (sb_re[VSLDU_VS2_RD]                            ),
     .vrf_rdata_i      (vrf_rdata[VSLDU_VS2_RD]                        ),
     .vrf_rvalid_i     (vrf_rvalid[VSLDU_VS2_RD]                       ),
-    .vrf_id_o         ({sb_id[SB_VSLDU_VD_WD], sb_id[SB_VSLDU_VS2_RD]})
+    .vrf_id_o         ({sb_id[NrReadPorts + VSLDU_VD_WD], sb_id[VSLDU_VS2_RD]})
   );
 `endif // VENTAGLIO
 

@@ -147,12 +147,12 @@ module spatz_vrf
       wbe_o          = wbe_i[VFU_VD_WD];
       wvalid_o[VFU_VD_WD] = wvalid_i;
       wscatter_en_o  = 1'b1; // TODO (bowwang): we assume only write from VFU need scatter, which may not hold
-    end else if (vtl_redirect_write_i[VLSU_VD_WD] == 1'b1) begin
-      waddr_o        = waddr_i[VLSU_VD_WD];
-      wdata_o        = wdata_i[VLSU_VD_WD];
-      we_o           = we_i[VLSU_VD_WD];
-      wbe_o          = wbe_i[VLSU_VD_WD];
-      wvalid_o[VLSU_VD_WD] = wvalid_i;
+    end else if (vtl_redirect_write_i[VLSU_VD_WD0] == 1'b1) begin
+      waddr_o        = waddr_i[VLSU_VD_WD0];
+      wdata_o        = wdata_i[VLSU_VD_WD0];
+      we_o           = we_i[VLSU_VD_WD0];
+      wbe_o          = wbe_i[VLSU_VD_WD0];
+      wvalid_o[VLSU_VD_WD0] = wvalid_i;
       wscatter_en_o  = 1'b0;
     end
 `endif
@@ -162,11 +162,7 @@ module spatz_vrf
     // second priority has the LSU, and third priority has the slide unit.
     for (int unsigned bank = 0; bank < NrVRFBanks; bank++) begin
 `ifdef BUF_FPU
-`ifdef DOUBLE_BW
       automatic logic write_request_vlsu = write_request[bank][VLSU_VD_WD0];
-`else
-      automatic logic write_request_vlsu = write_request[bank][VLSU_VD_WD];
-`endif
       w_vlsu_vfu_conflict[bank] = write_request_vlsu & write_request[bank][VFU_VD_WD];
       // Prioritize VFU when VFU buffer usage is high
       // Otherwise VLSU gets the priority
@@ -235,12 +231,12 @@ module spatz_vrf
 `else
       if (~w_vfu[bank]) begin
         // Prioritize VLSU interfaces
-        if (write_request[bank][VLSU_VD_WD]) begin
-          waddr[bank]          = f_vreg(waddr_i[VLSU_VD_WD]);
-          wdata[bank]          = wdata_i[VLSU_VD_WD];
-          we[bank]             = 1'b1;
-          wbe[bank]            = wbe_i[VLSU_VD_WD];
-          wvalid_o[VLSU_VD_WD] = 1'b1;
+        if (write_request[bank][VLSU_VD_WD0]) begin
+          waddr[bank]           = f_vreg(waddr_i[VLSU_VD_WD0]);
+          wdata[bank]           = wdata_i[VLSU_VD_WD0];
+          we[bank]              = 1'b1;
+          wbe[bank]             = wbe_i[VLSU_VD_WD0];
+          wvalid_o[VLSU_VD_WD0] = 1'b1;
         end else if (write_request[bank][VFU_VD_WD]) begin
           waddr[bank]         = f_vreg(waddr_i[VFU_VD_WD]);
           wdata[bank]         = wdata_i[VFU_VD_WD];
@@ -262,12 +258,12 @@ module spatz_vrf
           we[bank]            = 1'b1;
           wbe[bank]           = wbe_i[VFU_VD_WD];
           wvalid_o[VFU_VD_WD] = 1'b1;
-        end else if (write_request[bank][VLSU_VD_WD]) begin
-          waddr[bank]          = f_vreg(waddr_i[VLSU_VD_WD]);
-          wdata[bank]          = wdata_i[VLSU_VD_WD];
-          we[bank]             = 1'b1;
-          wbe[bank]            = wbe_i[VLSU_VD_WD];
-          wvalid_o[VLSU_VD_WD] = 1'b1;
+        end else if (write_request[bank][VLSU_VD_WD0]) begin
+          waddr[bank]           = f_vreg(waddr_i[VLSU_VD_WD0]);
+          wdata[bank]           = wdata_i[VLSU_VD_WD0];
+          we[bank]              = 1'b1;
+          wbe[bank]             = wbe_i[VLSU_VD_WD0];
+          wvalid_o[VLSU_VD_WD0] = 1'b1;
         end else if (write_request[bank][VSLDU_VD_WD]) begin
           waddr[bank]           = f_vreg(waddr_i[VSLDU_VD_WD]);
           wdata[bank]           = wdata_i[VSLDU_VD_WD];
@@ -328,18 +324,18 @@ module spatz_vrf
       rgather_en_o   = 1'b1;
       rdata_o[VFU_VS1_RD]  = rdata_i;
       rvalid_o[VFU_VS1_RD] = rvalid_i;
-    end else if (vtl_redirect_read_i[VLSU_VD_RD] == 1'b1) begin
-      raddr_o        = raddr_i[VLSU_VD_RD];
-      re_o           = re_i[VLSU_VD_RD];
+    end else if (vtl_redirect_read_i[VLSU_VD_RD0] == 1'b1) begin
+      raddr_o        = raddr_i[VLSU_VD_RD0];
+      re_o           = re_i[VLSU_VD_RD0];
       rgather_en_o   = 1'b0;
-      rdata_o[VLSU_VD_RD]  = rdata_i;
-      rvalid_o[VLSU_VD_RD] = rvalid_i;
-    end else if (vtl_redirect_read_i[VLSU_VS2_RD] == 1'b1) begin
-      raddr_o        = raddr_i[VLSU_VS2_RD];
-      re_o           = re_i[VLSU_VS2_RD];
+      rdata_o[VLSU_VD_RD0]  = rdata_i;
+      rvalid_o[VLSU_VD_RD0] = rvalid_i;
+    end else if (vtl_redirect_read_i[VLSU_VS2_RD0] == 1'b1) begin
+      raddr_o        = raddr_i[VLSU_VS2_RD0];
+      re_o           = re_i[VLSU_VS2_RD0];
       rgather_en_o   = 1'b0;
-      rdata_o[VLSU_VS2_RD]  = rdata_i;
-      rvalid_o[VLSU_VS2_RD] = rvalid_i;
+      rdata_o[VLSU_VS2_RD0]  = rdata_i;
+      rvalid_o[VLSU_VS2_RD0] = rvalid_i;
     end
 `endif
 
@@ -362,10 +358,10 @@ module spatz_vrf
         rvalid_o[VLSU_VD_RD0] = 1'b1;
       end
 `else
-      else if (read_request[bank][VLSU_VS2_RD]) begin
-        raddr[bank][0]        = f_vreg(raddr_i[VLSU_VS2_RD]);
-        rdata_o[VLSU_VS2_RD]  = rdata[bank][0];
-        rvalid_o[VLSU_VS2_RD] = 1'b1;
+      else if (read_request[bank][VLSU_VS2_RD0]) begin
+        raddr[bank][0]        = f_vreg(raddr_i[VLSU_VS2_RD0]);
+        rdata_o[VLSU_VS2_RD0]  = rdata[bank][0];
+        rvalid_o[VLSU_VS2_RD0] = 1'b1;
       end
 `endif
 
@@ -406,10 +402,10 @@ module spatz_vrf
         rvalid_o[VLSU_VS2_RD1] = 1'b1;
       end
 `else
-      else if (read_request[bank][VLSU_VD_RD]) begin
-        raddr[bank][2]       = f_vreg(raddr_i[VLSU_VD_RD]);
-        rdata_o[VLSU_VD_RD]  = rdata[bank][2];
-        rvalid_o[VLSU_VD_RD] = 1'b1;
+      else if (read_request[bank][VLSU_VD_RD0]) begin
+        raddr[bank][2]       = f_vreg(raddr_i[VLSU_VD_RD0]);
+        rdata_o[VLSU_VD_RD0]  = rdata[bank][2];
+        rvalid_o[VLSU_VD_RD0] = 1'b1;
       end
 `endif
     end

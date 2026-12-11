@@ -588,12 +588,15 @@ module spatz_controller
       end
     end
 `else
-    // Store the decisions for all write-destination ports: VFU, VLSU, VSLDU
-    for (int unsigned port = 0; port < NrVregfilePorts; port++) begin
-      if (sb_enable_o[port] && (port inside {SB_VFU_VD_WD, SB_VLSU_VD_WD, SB_VSLDU_VD_WD})) begin
-        automatic int unsigned port_idx = port - SB_VFU_VD_WD;
-        wrote_result_narrowing_d[sb_id_i[port]] = sb_wrote_result_i[port_idx] ^ narrow_wide_q[sb_id_i[port]];
-        wrote_result_d[sb_id_i[port]]           = sb_wrote_result_i[port_idx] && (!narrow_wide_q[sb_id_i[port]] || wrote_result_narrowing_q[sb_id_i[port]]);
+    // Store the decisions for all write-destination ports: VFU, VLSU(s), VSLDU
+    for (int unsigned port = NrReadPorts; port < NrVregfilePorts; port++) begin
+      if (sb_enable_o[port]) begin
+        automatic int unsigned port_idx = port - NrReadPorts;
+        wrote_result_narrowing_d[sb_id_i[port]] =
+            sb_wrote_result_i[port_idx] ^ narrow_wide_q[sb_id_i[port]];
+        wrote_result_d[sb_id_i[port]] =
+            sb_wrote_result_i[port_idx] &&
+            (!narrow_wide_q[sb_id_i[port]] || wrote_result_narrowing_q[sb_id_i[port]]);
       end
     end
 `endif
@@ -715,7 +718,7 @@ module spatz_controller
             if (spatz_req.vd_is_src && |((32'b1 << spatz_req.vd) & VTLVreg_q) ) // VFU read: vd
               vtl_table_d[spatz_req.id].read[SB_VFU_VD_RD] = 1'b1;
             if (spatz_req.use_vd    && |((32'b1 << spatz_req.vd) & VTLVreg_q) )   // VFU write: vd
-              vtl_table_d[spatz_req.id].write[SB_VFU_VD_WD-NrReadPorts] = 1'b1;
+              vtl_table_d[spatz_req.id].write[VFU_VD_WD] = 1'b1;
           end
           LSU: begin
             // bowwang: we do not set ld/st instruction as `use_vtl`
@@ -725,10 +728,10 @@ module spatz_controller
             // Normal ld/st instructions are considered
             // `vlx` instructions never map to VTL
             if (spatz_req.use_vd && |((32'b1 << spatz_req.op_vtl.old_vd) & VTLVreg_q) && !spatz_req.op_vtl.is_load_idx && spatz_req.op_mem.is_load) begin
-              vtl_table_d[spatz_req.id].write[SB_VLSU_VD_WD-NrReadPorts] = 1'b1; // w
+              vtl_table_d[spatz_req.id].write[VLSU_VD_WD0] = 1'b1; // w
             end
             if (spatz_req.use_vd && |((32'b1 << spatz_req.op_vtl.old_vd) & VTLVreg_q) && !spatz_req.op_vtl.is_load_idx && !spatz_req.op_mem.is_load) begin
-              vtl_table_d[spatz_req.id].read[SB_VLSU_VD_RD] = 1'b1; // r
+              vtl_table_d[spatz_req.id].read[SB_VLSU_VD_RD0] = 1'b1; // r
             end
           end
           default: begin

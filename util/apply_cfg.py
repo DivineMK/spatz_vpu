@@ -32,6 +32,16 @@ with open(cfg_path, "r") as f:
 
 cfg = data["spatz"]
 
+if cfg.get("double_bw") and cfg.get("dual_vlsu"):
+    raise ValueError("`double_bw` and `dual_vlsu` cannot both be enabled.")
+expected_nports = cfg["n_fpu"] * (2 if (cfg.get("double_bw") or cfg.get("dual_vlsu")) else 1)
+if cfg["spatz_nports"] != expected_nports:
+    raise ValueError(
+        f"`spatz_nports` ({cfg['spatz_nports']}) must equal {expected_nports} "
+        f"for n_fpu={cfg['n_fpu']}, double_bw={cfg.get('double_bw')}, "
+        f"dual_vlsu={cfg.get('dual_vlsu')}."
+    )
+
 # The template derives RVF/RVD from cfg['cores'][0]['isa_parsed'], matching
 # the shape the cluster's own clustergen.py passes in. Build the same shape
 # here from a plain 'isa' string so standalone generation stays on the same
