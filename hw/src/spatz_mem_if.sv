@@ -73,7 +73,8 @@ module spatz_mem_if #(
   localparam int unsigned BeatWindow = MaxReadOutstanding * MaxBurstBeats;
   localparam int unsigned LenBeatsWidth = cc_pkg::cnt_width(MaxBurstBeats);
   // assume every VLSU port access same path, AXI or TCDM
-  localparam logic [AddrWidth-1:0] TcdmBaseMask = ({AddrWidth{1'b1}} >> TcdmAddrWidth) << TcdmAddrWidth;
+  localparam logic [AddrWidth-1:0] TcdmBaseMask =
+      ({AddrWidth{1'b1}} >> TcdmAddrWidth) << TcdmAddrWidth;
   function automatic logic is_tcdm_addr(logic [AddrWidth-1:0] addr);
     return ((addr & TcdmBaseMask) == (tcdm_addr_base_i & TcdmBaseMask))
         || (TCDMAliasEnable && ((addr & TcdmBaseMask) == (TCDMAliasStart & TcdmBaseMask)));
@@ -103,7 +104,7 @@ module spatz_mem_if #(
   localparam int unsigned RequestChannelWidthBits = $bits(spatz_req_chan_t);
   localparam int unsigned GroupFifoDataWidthBits =
       NrPorts * (1 + RequestChannelWidthBits) + BytesWidth + 2;
-  typedef logic [GroupFifoDataWidthBits-1:0] group_fifo_data_t;
+  typedef logic [GroupFifoDataWidthBits-1:0] group_data_t;
   typedef logic [cc_pkg::cnt_width(TcdmMaxOutstanding)-1:0] tcdm_count_t;
 
   logic axi_request_accept, axi_response_accept;
@@ -204,12 +205,12 @@ module spatz_mem_if #(
   ) i_spatz_narrow_join (
       .clk_i,
       .rst_ni,
-      .narrow_req_i(spatz_join_slv_req),
-      .narrow_rsp_o(spatz_join_slv_rsp),
-      .wide_req_o  (join_wide_req),
-      .wide_rsp_i  (join_wide_rsp),
-      .write_busy_i    (write_busy),
-      .rsp_mask_valid_o(read_rsp_mask_valid),
+      .narrow_req_i       (spatz_join_slv_req),
+      .narrow_rsp_o       (spatz_join_slv_rsp),
+      .wide_req_o         (join_wide_req),
+      .wide_rsp_i         (join_wide_rsp),
+      .write_busy_i       (write_busy),
+      .rsp_mask_valid_o   (read_rsp_mask_valid),
       .request_accept_o   (axi_request_accept),
       .write_beat_accept_o(axi_write_beat_accept),
       .response_accept_o  (axi_response_accept)
@@ -227,14 +228,12 @@ module spatz_mem_if #(
 
   always_comb begin : proc_last_lane
     last_lane = '0;
-    for (int p = 0; p < NrPorts; p++)
-      if (lane_mask[p]) last_lane = p;
+    for (int p = 0; p < NrPorts; p++) if (lane_mask[p]) last_lane = p;
   end
 
   always_comb begin : proc_realign_len
     realign_len_bytes = head_len_bytes;
-    if (!head_contiguous)
-      realign_len_bytes = head_len_bytes + (last_lane * 8);
+    if (!head_contiguous) realign_len_bytes = head_len_bytes + (last_lane * 8);
   end
 
   spatz_beat_realign #(
@@ -249,10 +248,10 @@ module spatz_mem_if #(
       .clk_i,
       .rst_ni,
       .up_req_i(join_wide_req),
-      .up_req_ready_o(/* unused */),
+      .up_req_ready_o(  /* unused */),
       .up_len_bytes_i(realign_len_bytes),
       .up_contiguous_i(head_contiguous),
-      .up_last_i(head_last),   // used for assertion
+      .up_last_i(head_last),  // used for assertion
       .up_rsp_o(join_wide_rsp),
       .up_rsp_ready_i(read_rsp_mask_valid),
       .dn_req_o(spatz_wide_req),
@@ -264,17 +263,17 @@ module spatz_mem_if #(
   );
 
   tcdm_to_axi #(
-      .DataWidth    (WideDataWidth),
-      .TcdmAddrWidth(AddrWidth),
-      .AxiAddrWidth (AddrWidth),
-      .MaxReadOutstanding(MaxReadOutstanding),
+      .DataWidth          (WideDataWidth),
+      .TcdmAddrWidth      (AddrWidth),
+      .AxiAddrWidth       (AddrWidth),
+      .MaxReadOutstanding (MaxReadOutstanding),
       .MaxWriteOutstanding(MaxWriteOutstanding),
-      .MaxBurstBeats(MaxBurstBeats),
-      .tcdm_req_t   (wide_req_t),
-      .tcdm_rsp_t   (wide_rsp_t),
-      .axi_req_t    (axi_req_t),
-      .axi_rsp_t    (axi_rsp_t),
-      .axi_ar_chan_t(axi_ar_chan_t)
+      .MaxBurstBeats      (MaxBurstBeats),
+      .tcdm_req_t         (wide_req_t),
+      .tcdm_rsp_t         (wide_rsp_t),
+      .axi_req_t          (axi_req_t),
+      .axi_rsp_t          (axi_rsp_t),
+      .axi_ar_chan_t      (axi_ar_chan_t)
   ) i_tcdm_to_axi (
       .clk_i,
       .rst_ni,
@@ -284,12 +283,12 @@ module spatz_mem_if #(
       .tcdm_read_rsp_ready_i(spatz_wide_rsp_ready),
       .write_busy_o(write_busy),
       .write_w_busy_o(write_w_busy),
-      .axi_req_o (axi_req_o),
-      .axi_rsp_i (axi_rsp_i)
+      .axi_req_o(axi_req_o),
+      .axi_rsp_i(axi_rsp_i)
   );
 
 
-  assign axi_data_busy = fifo_valid_o || write_w_busy || realign_busy ||
+  assign axi_data_busy = (|spatz_axi_req_valid_q) || write_w_busy || realign_busy ||
                          read_rsp_mask_valid;
   assign axi_path_busy = axi_data_busy || write_busy;
   assign vlsu_port_busy_o = any_valid || tcdm_path_busy || axi_path_busy;
