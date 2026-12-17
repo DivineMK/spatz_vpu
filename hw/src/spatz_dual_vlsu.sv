@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Wrapper over `NumVlsu` independent `spatz_vlsu` units. Only tested with NumVlsu=2
-// Dispatches incoming LSU instructions idle-first in round-robin order
+// Dispatches incoming LSU instructions in strict fixed round-robin order
 // Tag AXI requests with `axi_order_*` signals to allow serving consecutive
 // ops from different VLSUs in program order without having to wait until older
 // ops fully finishes
@@ -75,7 +75,6 @@ module spatz_dual_vlsu
     input  logic                                             axi_order_ready_i
 );
 
-  localparam int unsigned InflightCntWidth = cc_pkg::cnt_width(NrParallelInstructions);
   localparam logic [AddrWidth-1:0] TcdmBaseMask =
       ({AddrWidth{1'b1}} >> TcdmAddrWidth) << TcdmAddrWidth;
 
@@ -86,49 +85,39 @@ module spatz_dual_vlsu
 
   logic [    NumVlsu-1:0] vlsu_req_valid;
   logic [    NumVlsu-1:0] vlsu_req_ready;
-  logic [    NumVlsu-1:0] vlsu_idle;
-  logic [    NumVlsu-1:0] idle_ready;
-  logic [    NumVlsu-1:0] arb_req;
-  logic [VlsuIdWidth-1:0] sel_vlsu;
+  logic [VlsuIdWidth-1:0] sel_vlsu_d, sel_vlsu_q;
   logic                   spatz_vlsu_req_valid;
   logic                   spatz_vlsu_req_push;
+  logic                   spatz_vlsu_req_accept;
   logic                   demux_ready;
   logic [  AddrWidth-1:0] req_addr;
   logic                   req_is_tcdm;
 
-  // Prefer an idle VLSU when available; fall back to any ready VLSU in RR order.
-  assign idle_ready           = vlsu_idle & vlsu_req_ready;
-  assign arb_req              = (|idle_ready) ? idle_ready : vlsu_req_ready;
-  assign spatz_vlsu_req_valid = spatz_req_valid_i && (spatz_req_i.ex_unit == LSU);
-  assign spatz_vlsu_req_push  = spatz_vlsu_req_valid && axi_order_ready_i;
+  assign spatz_vlsu_req_valid  = spatz_req_valid_i && (spatz_req_i.ex_unit == LSU);
+  assign spatz_vlsu_req_push   = spatz_vlsu_req_valid && axi_order_ready_i;
+  assign spatz_vlsu_req_accept = spatz_vlsu_req_push && demux_ready;
 
-  cc_rr_arb_tree #(
-      .NumIn    (NumVlsu),
-      .data_t   (logic),
-      .ExtPrio  (1'b0),
-      .AxiVldRdy(1'b0),
-      .LockIn   (1'b0),     // req_i can change until gnt_i is asserted
-      .FairArb  (1'b0)
-  ) i_vlsu_rr_arb (
-      .clk_i (clk_i),
-      .rst_ni(rst_ni),
-      .clr_i (1'b0),
-      .rr_i  ('0),
-      .req_i (arb_req),
-      .gnt_o (  /* unused */),
-      .data_i('0),
-      .req_o (  /* unused */),
-      .gnt_i (spatz_vlsu_req_push),
-      .data_o(  /* unused */),
-      .idx_o (sel_vlsu)
-  );
+  // Strict fixed round-robin: wait for the targeted VLSU instead of spilling
+  // to another ready VLSU so alternating ops stay pinned without role swaps.
+  always_comb begin : proc_sel_vlsu
+    sel_vlsu_d = sel_vlsu_q;
+    if (spatz_vlsu_req_accept) begin
+      sel_vlsu_d = (sel_vlsu_q == VlsuIdWidth'(NumVlsu - 1)) ? '0 :
+                   (sel_vlsu_q + VlsuIdWidth'(1));
+    end
+  end
+
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) sel_vlsu_q <= '0;
+    else         sel_vlsu_q <= sel_vlsu_d;
+  end
 
   cc_stream_demux #(
       .NumOup(NumVlsu)
   ) i_vlsu_dispatch_demux (
       .inp_valid_i(spatz_vlsu_req_push),
       .inp_ready_o(demux_ready),
-      .oup_sel_i  (sel_vlsu),
+      .oup_sel_i  (sel_vlsu_q),
       .oup_valid_o(vlsu_req_valid),
       .oup_ready_i(vlsu_req_ready)
   );
@@ -138,35 +127,10 @@ module spatz_dual_vlsu
   // Record AXI dispatches in issue order
   assign req_addr          = AddrWidth'(spatz_req_i.rs1[31:0]);
   assign req_is_tcdm       = is_tcdm_addr(req_addr);
-  assign axi_order_valid_o = spatz_vlsu_req_valid && spatz_req_ready_o && !req_is_tcdm;
-  assign axi_order_id_o    = sel_vlsu;
+  assign axi_order_valid_o = spatz_vlsu_req_accept && !req_is_tcdm;
+  assign axi_order_id_o    = sel_vlsu_q;
 
   for (genvar fu = 0; fu < NumVlsu; fu++) begin : gen_vlsu
-    logic [InflightCntWidth-1:0] inflight_cnt;
-    logic                        vlsu_accept;
-    logic                        vlsu_cnt_en;
-    logic                        vlsu_cnt_down;
-
-    assign vlsu_accept   = vlsu_req_valid[fu] && vlsu_req_ready[fu];
-    assign vlsu_cnt_en   = vlsu_accept ^ spatz_mem_finished_o[fu];
-    assign vlsu_cnt_down = spatz_mem_finished_o[fu] && !vlsu_accept;
-    assign vlsu_idle[fu] = (inflight_cnt == '0);
-
-    cc_counter #(
-        .Width         (InflightCntWidth),
-        .StickyOverflow(1'b0)
-    ) i_inflight_cnt (
-        .clk_i     (clk_i),
-        .rst_ni    (rst_ni),
-        .clr_i     (1'b0),
-        .en_i      (vlsu_cnt_en),
-        .load_i    (1'b0),
-        .down_i    (vlsu_cnt_down),
-        .d_i       ('0),
-        .q_o       (inflight_cnt),
-        .overflow_o(  /* unused */)
-    );
-
     spatz_vlsu #(
         .NrMemPorts        (PortsPerVlsu),
         .NrOutstandingLoads(NrOutstandingLoads),
