@@ -75,17 +75,9 @@ module spatz_vrf
   endfunction: f_vreg
 
   function automatic logic [$clog2(NrVRFBanks)-1:0] f_bank(vrf_addr_t addr);
-`ifdef DOUBLE_BW
-    // Use a simple vector register to bank mapping
-    // No particular performance benefit from barber pole layout since 3R ports per bank is already available
+    // Use a simple word-to-bank mapping so consecutive vector streams keep the
+    // same bank phase instead of rotating into fixed VFU/VLSU conflicts.
     f_bank = addr[$clog2(NrVRFBanks)-1:0];
-`else
-    // Is this vreg divisible by eight?
-    automatic logic [1:0] vreg8 = addr[$clog2(8*NrWordsPerVector) +: 2];
-
-    // Barber's pole. Advance the starting bank of each vector by one every eight vector registers.
-    f_bank = addr[$clog2(NrVRFBanks)-1:0] + vreg8;
-`endif
   endfunction: f_bank
 
   /////////////
