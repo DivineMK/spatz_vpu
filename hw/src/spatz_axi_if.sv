@@ -2,11 +2,13 @@
 // Solderpad Hardware License, Version 0.51, see LICENSE for details.
 // SPDX-License-Identifier: SHL-0.51
 
-// Joins narrow VLSU requests into wide beats, realigns bursts, and converts them to AXI
+// Joins narrow VLSU requests into wide beats, realigns bursts, and converts them to AXI.
+// Supports `NumCores` frontends serialized through a minimal 1-bit ownership lock.
 
 `include "common_cells/assertions.svh"
 
 module spatz_axi_if #(
+    parameter  int unsigned NumCores            = 1,
     parameter  int unsigned NrPorts             = 8,
     parameter  int unsigned DataWidth           = 64,
     parameter  int unsigned AddrWidth           = 48,
@@ -29,13 +31,15 @@ module spatz_axi_if #(
     parameter  type         axi_ar_chan_t       = logic,
     parameter  type         wide_req_t          = logic,
     parameter  type         wide_rsp_t          = logic,
+    // Derived parameters
+    localparam int unsigned CoreIdWidth         = cc_pkg::idx_width(NumCores)
 ) (
     input logic clk_i,
     input logic rst_ni,
 
     // Upstream AXI grouped req/rsp
-    input  spatz_axi_req_t req_i,
-    output spatz_axi_rsp_t rsp_o,
+    input  spatz_axi_req_t [NumCores-1:0] req_i,
+    output spatz_axi_rsp_t [NumCores-1:0] rsp_o,
 
     output axi_req_t axi_req_o,
     input  axi_rsp_t axi_rsp_i
@@ -68,11 +72,11 @@ module spatz_axi_if #(
   core_id_t                                   sel_core;
   logic                                       sel_valid;
   spatz_axi_req_t                             sel_req;
-  logic                         core_req_accept;
-  logic                         core_write_beat_accept;
-  logic                         core_rsp_accept;
-  logic           [NrPorts-1:0] core_rsp_valid;
-  logic                         core_busy;
+  logic           [NumCores-1:0]              core_req_accept;
+  logic           [NumCores-1:0]              core_write_beat_accept;
+  logic           [NumCores-1:0]              core_rsp_accept;
+  logic           [NumCores-1:0][NrPorts-1:0] core_rsp_valid;
+  logic           [NumCores-1:0]              core_busy;
 
   assign sel_req = req_i[sel_core];
 
@@ -187,29 +191,87 @@ module spatz_axi_if #(
 
   assign axi_backend_busy = write_busy || write_w_busy || realign_busy || read_rsp_mask_valid;
 
-  assign req_accept_o        = axi_request_accept;
-  assign write_beat_accept_o = axi_write_beat_accept;
-  assign rsp_accept_o        = axi_response_accept;
-  for (genvar p = 0; p < NrPorts; p++) begin : gen_rsp_out
-    assign rsp_chan_o[p]  = spatz_join_slv_rsp[p].p;
-    assign rsp_valid_o[p] = spatz_join_slv_rsp[p].p_valid;
+  // Minimal 1-bit cross-core lock
+  // Only 1 core is supposed to use this spatz_axi_if at a time
+  if (NumCores > 1) begin : gen_multi_core_arb
+    logic locked_d, locked_q;
+    core_id_t owner_d, owner_q;
 
-  assign sel_core               = '0;
-  assign sel_valid              = req_i.q_valid;
-  assign core_req_accept        = axi_request_accept;
-  assign core_write_beat_accept = axi_write_beat_accept;
-  assign core_rsp_accept        = axi_response_accept;
-  for (genvar p = 0; p < NrPorts; p++) begin : gen_core_rsp
-    assign core_rsp_valid[p] = spatz_join_slv_rsp[p].p_valid;
+    // sel_core/sel_valid must never depend on axi_backend_busy because
+    // write_busy depends combinationally on q_valid (combinational loop).
+    always_comb begin : proc_core_sel
+      sel_core  = owner_q;
+      sel_valid = 1'b0;
+      if (locked_q) begin
+        sel_valid = req_i[owner_q].q_valid;
+      end else begin
+        for (int i = NumCores - 1; i >= 0; i--) begin
+          if (req_i[i].q_valid) begin
+            sel_core  = core_id_t'(i);
+            sel_valid = 1'b1;
+          end
+        end
+      end
+    end
+
+    // Always acquire lock even for single-beat reads so we do not release
+    // before i_rsp_mask_fifo registers the pending response
+    always_comb begin : proc_core_lock
+      locked_d = locked_q;
+      owner_d  = owner_q;
+      if (!locked_q) begin
+        if (sel_valid) begin
+          owner_d  = sel_core;
+          locked_d = 1'b1;
+        end
+      end else if (!axi_backend_busy && !req_i[owner_q].q_valid) begin
+        locked_d = 1'b0;
+      end
+    end
+
+    always_ff @(posedge clk_i or negedge rst_ni) begin
+      if (!rst_ni) begin
+        locked_q <= 1'b0;
+        owner_q  <= '0;
+      end else begin
+        locked_q <= locked_d;
+        owner_q  <= owner_d;
+      end
+    end
+
+    // Steer cycle-0 accepts/responses with sel_core before owner_q updates.
+    for (genvar c = 0; c < NumCores; c++) begin : gen_core_steer
+      assign core_req_accept[c]        = axi_request_accept && (sel_core == core_id_t'(c));
+      assign core_write_beat_accept[c] = axi_write_beat_accept && (sel_core == core_id_t'(c));
+      assign core_rsp_accept[c]        = axi_response_accept && (sel_core == core_id_t'(c));
+      for (genvar p = 0; p < NrPorts; p++) begin : gen_core_rsp
+        assign core_rsp_valid[c][p] = spatz_join_slv_rsp[p].p_valid && (sel_core == core_id_t'(c));
+      end
+      assign core_busy[c] = locked_q && (owner_q == core_id_t'(c)) && axi_backend_busy;
+    end
+
+    `ASSERT(ArbUnlockedRegEmpty_A, !locked_q |-> !(realign_busy || read_rsp_mask_valid))
+    `ASSERT(ArbUnlockedWriteEmpty_A, (!locked_q && !sel_valid) |-> !write_busy)
+    `ASSERT(ArbNoMultiCoreReqAccept_A, $onehot0(core_req_accept))
+    `ASSERT(ArbNoMultiCoreRspAccept_A, $onehot0(core_rsp_accept))
+  end else begin : gen_single_core
+    assign sel_core                  = '0;
+    assign sel_valid                 = req_i[0].q_valid;
+    assign core_req_accept[0]        = axi_request_accept;
+    assign core_write_beat_accept[0] = axi_write_beat_accept;
+    assign core_rsp_accept[0]        = axi_response_accept;
+    for (genvar p = 0; p < NrPorts; p++) begin : gen_core_rsp
+      assign core_rsp_valid[0][p] = spatz_join_slv_rsp[p].p_valid;
+    end
+    assign core_busy[0] = axi_backend_busy;
   end
-  assign core_busy = axi_backend_busy;
 
   for (genvar c = 0; c < NumCores; c++) begin : gen_rsp_out
     assign rsp_o[c].req_accept        = core_req_accept[c];
     assign rsp_o[c].write_beat_accept = core_write_beat_accept[c];
     assign rsp_o[c].rsp_accept        = core_rsp_accept[c];
-    for (genvar p = 0; p < NrPorts; p++) begin : gen_rsp_chan
-      assign rsp_o[c].rsp_chan[p] = spatz_join_slv_rsp[p].p;
+    for (genvar lane = 0; lane < NrPorts; lane++) begin : gen_rsp_chan
+      assign rsp_o[c].rsp_chan[lane].data = spatz_join_slv_rsp[lane].p.data;
     end
     assign rsp_o[c].rsp_valid = core_rsp_valid[c];
     assign rsp_o[c].busy      = core_busy[c];

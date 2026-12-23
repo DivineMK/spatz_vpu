@@ -143,6 +143,7 @@ module spatz_mem_if #(
   );
 
   spatz_axi_if #(
+      .NumCores           (1),
       .NrPorts            (NrPorts),
       .DataWidth          (DataWidth),
       .AddrWidth          (AddrWidth),
