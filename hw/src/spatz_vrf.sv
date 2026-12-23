@@ -75,7 +75,7 @@ module spatz_vrf
   endfunction: f_vreg
 
   function automatic logic [$clog2(NrVRFBanks)-1:0] f_bank(vrf_addr_t addr);
-`ifdef DOUBLE_BW
+`ifndef BARBER_POLE
     // Use a simple vector register to bank mapping
     // No particular performance benefit from barber pole layout since 3R ports per bank is already available
     f_bank = addr[$clog2(NrVRFBanks)-1:0];
