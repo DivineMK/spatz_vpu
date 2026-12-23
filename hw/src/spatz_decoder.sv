@@ -12,7 +12,9 @@ module spatz_decoder
   import rvv_pkg::*;
   import fpnew_pkg::roundmode_e;
   import fpnew_pkg::fmt_mode_t;
-  (
+  #(
+    parameter bit EnableFpu = 1'b1
+  ) (
     input  logic         clk_i,
     input  logic         rst_ni,
     // Request
@@ -1122,7 +1124,7 @@ module spatz_decoder
         spatz_riscv_instr::VFWNMSAC_VF,
         spatz_riscv_instr::VFSLIDE1UP_VF,
         spatz_riscv_instr::VFSLIDE1DOWN_VF: begin
-          if (spatz_pkg::FPU) begin
+          if (spatz_pkg::FPU && EnableFpu) begin
             automatic opcodev_func3_e func3 = opcodev_func3_e'(decoder_req_i.instr[14:12]);
             automatic vreg_t arith_s1       = decoder_req_i.instr[19:15];
             automatic vreg_t arith_s2       = decoder_req_i.instr[24:20];
@@ -1596,7 +1598,7 @@ module spatz_decoder
 
         // Move to the scalar FP RF
         spatz_riscv_instr::VFMV_F_S: begin
-          if (spatz_pkg::FPU) begin
+          if (spatz_pkg::FPU && EnableFpu) begin
             automatic vreg_t arith_s2 = decoder_req_i.instr[24:20];
             automatic vreg_t arith_d  = decoder_req_i.instr[11:7];
 
@@ -1681,7 +1683,7 @@ module spatz_decoder
         spatz_riscv_instr::FNMADD_B,
         spatz_riscv_instr::FCVT_B_H,
         spatz_riscv_instr::FCVT_H_B: begin
-          if (spatz_pkg::FPU && spatz_pkg::RVF) begin
+          if (spatz_pkg::FPU && EnableFpu && spatz_pkg::RVF) begin
             spatz_req.ex_unit            = VFU;
             spatz_req.rd                 = decoder_req_i.instr[11:7];
             spatz_req.use_rd             = 1'b1;
@@ -1787,7 +1789,7 @@ module spatz_decoder
         spatz_riscv_instr::FNMADD_H,
         spatz_riscv_instr::FCVT_H_S,
         spatz_riscv_instr::FCVT_S_H: begin
-          if (spatz_pkg::FPU && spatz_pkg::RVF) begin
+          if (spatz_pkg::FPU && EnableFpu && spatz_pkg::RVF) begin
             spatz_req.ex_unit            = VFU;
             spatz_req.rd                 = decoder_req_i.instr[11:7];
             spatz_req.use_rd             = 1'b1;
@@ -1896,7 +1898,7 @@ module spatz_decoder
         spatz_riscv_instr::FNMADD_S,
         spatz_riscv_instr::FCVT_S_D,
         spatz_riscv_instr::FCVT_D_S: begin
-          if (spatz_pkg::FPU && spatz_pkg::RVF) begin
+          if (spatz_pkg::FPU && EnableFpu && spatz_pkg::RVF) begin
             spatz_req.ex_unit            = VFU;
             spatz_req.rd                 = decoder_req_i.instr[11:7];
             spatz_req.use_rd             = 1'b1;
@@ -2003,7 +2005,7 @@ module spatz_decoder
         spatz_riscv_instr::FMSUB_D,
         spatz_riscv_instr::FNMSUB_D,
         spatz_riscv_instr::FNMADD_D: begin
-          if (spatz_pkg::FPU && spatz_pkg::RVD) begin
+          if (spatz_pkg::FPU && EnableFpu && spatz_pkg::RVD) begin
             spatz_req.ex_unit            = VFU;
             spatz_req.rd                 = decoder_req_i.instr[11:7];
             spatz_req.use_rd             = 1'b1;

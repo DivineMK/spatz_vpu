@@ -33,7 +33,7 @@ DEFAULT_SPATZ_CFG = {
     'isa': 'rv32imafd',
 }
 
-SHARED_PKG_KEYS = ['mempool', 'vlen', 'n_fpu', 'n_ipu', 'spatz_fpu', 'isa']
+SHARED_PKG_KEYS = ['mempool', 'vlen', 'n_fpu', 'n_ipu', 'isa']
 
 
 def validate_spatz_core(c, idx=None):
@@ -74,7 +74,9 @@ if 'spatz_cores' in data:
                 raise ValueError(
                     f"core {idx}: `{k}` ({c[k]}) disagrees with core 0 ({per_core[0][k]})."
                 )
-    merged = per_core[0].copy()
+    # Package FP formats and ELEN must come from an FPU-enabled core. The
+    # per-core SpatzEnableFpu parameter disables individual instances instead.
+    merged = next((c.copy() for c in per_core if c['spatz_fpu']), per_core[0].copy())
     merged['double_bw'] = any(c['double_bw'] for c in per_core)
     merged['dual_vlsu'] = any(c['dual_vlsu'] for c in per_core)
     merged['spatz_nports'] = max(c['spatz_nports'] for c in per_core)

@@ -38,7 +38,8 @@ module spatz import spatz_pkg::*; import rvv_pkg::*; import fpnew_pkg::*; import
     parameter type                          x_register_t        = logic,
     parameter type                          x_commit_t          = logic,
     parameter type                          x_result_t          = logic,
-    /// FPU configuration.
+    /// FPU configuration. Disabling the FPU keeps integer, memory, and slide units active.
+    parameter bit                           EnableFpu           = 1'b1,
     parameter fpu_implementation_t          FPUImplementation   = fpu_implementation_t'(0),
     /// Address width of the scalar FPU LSU request interface.
     parameter int                  unsigned AddrWidth           = 32,
@@ -401,7 +402,7 @@ module spatz import spatz_pkg::*; import rvv_pkg::*; import fpnew_pkg::*; import
   assign acc_rsp_ready_top   = rsp_ready_i;
 `endif
 
-  if (!FPU) begin: gen_no_fpu_sequencer
+  if (!(FPU && EnableFpu)) begin: gen_no_fpu_sequencer
     // Spatz configured without an FPU. Just forward the requests to Spatz.
     assign issue_req           = acc_issue_req_top;
     assign issue_valid         = acc_issue_valid_top;
@@ -563,6 +564,7 @@ module spatz import spatz_pkg::*; import rvv_pkg::*; import fpnew_pkg::*; import
     .NrWritePorts     (NrWritePorts            ),
     .DualVlsu         (DualVlsu                ),
     .RegisterRsp      (RegisterRsp             ),
+    .EnableFpu        (EnableFpu               ),
     .spatz_issue_req_t(spatz_issue_req_t       ),
     .spatz_issue_rsp_t(spatz_issue_rsp_t       ),
     .spatz_rsp_t      (spatz_rsp_t             ),
@@ -765,6 +767,7 @@ module spatz import spatz_pkg::*; import rvv_pkg::*; import fpnew_pkg::*; import
 `endif
 
   spatz_vfu #(
+    .EnableFpu        (EnableFpu),
     .FPUImplementation(FPUImplementation),
     .EnableDca        (EnableDca)
   ) i_vfu (

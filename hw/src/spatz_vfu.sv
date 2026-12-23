@@ -18,6 +18,7 @@ module spatz_vfu
   import cc_pkg::idx_width;
   import fpnew_pkg::*; #(
     /// FPU configuration.
+    parameter bit EnableFpu = 1'b1,
     parameter fpu_implementation_t FPUImplementation = fpu_implementation_t'(0),
     /// Enable external Direct Compute Access requests into the FPU lanes.
     parameter bit EnableDca = 1'b0,
@@ -204,7 +205,7 @@ module spatz_vfu
 
   // Is this a FPU instruction
   logic is_fpu_insn;
-  assign is_fpu_insn = FPU && spatz_req.op inside {[VFADD:VSDOTP]};
+  assign is_fpu_insn = FPU && EnableFpu && spatz_req.op inside {[VFADD:VSDOTP]};
 
   // Is the FPU busy?
   logic is_fpu_busy;
@@ -412,7 +413,7 @@ module spatz_vfu
       for (int fpu = 0; fpu < N_FPU; fpu++)
         fpu_status_o |= fpu_status_q[fpu];
 
-      if (FPU) begin
+      if (FPU && EnableFpu) begin
         unique case (spatz_req.vtype.vsew)
           EW_64: begin
             if (RVD) begin
@@ -1787,7 +1788,7 @@ assign vfcmp_result_accepted = result_tag.is_cmp && fu_word_complete && result_r
   `FPU_TYPEDEF_REQRSP_ALL(fpu, ELEN, vfu_tag_t)
   `DCA_TYPEDEF_ALL(dca_lane, ELEN)
 
-  if (FPU) begin: gen_fpu
+  if (FPU && EnableFpu) begin: gen_fpu
 
     dca_lane_req_t [N_FPU-1:0] dca_lane_req;
     dca_lane_rsp_t [N_FPU-1:0] dca_lane_rsp;

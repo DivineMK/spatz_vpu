@@ -22,6 +22,7 @@ module spatz_controller
     parameter int  unsigned VlsuFenceCnt      = 3,
     parameter bit           DualVlsu          = 1'b0,
     parameter bit           RegisterRsp       = 0,
+    parameter bit           EnableFpu         = 1'b1,
     parameter type          spatz_issue_req_t = logic,
     parameter type          spatz_issue_rsp_t = logic,
     parameter type          spatz_rsp_t       = logic,
@@ -242,7 +243,9 @@ module spatz_controller
   decoder_rsp_t decoder_rsp;
   logic         decoder_rsp_valid;
 
-  spatz_decoder i_decoder (
+  spatz_decoder #(
+    .EnableFpu (EnableFpu)
+  ) i_decoder (
     .clk_i              (clk_i            ),
     .rst_ni             (rst_ni           ),
     // Request
