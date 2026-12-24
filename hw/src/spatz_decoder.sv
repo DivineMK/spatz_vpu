@@ -935,6 +935,8 @@ module spatz_decoder
               spatz_req.vs2                = spatz_req.vs1;
               spatz_req.use_vs2            = (func3 == OPIVV);
               spatz_req.op_arith.is_scalar = decoder_req_i.instr inside {spatz_riscv_instr::VMV_S_X};
+              // use this to differentiate vmv and vfmv
+              spatz_req.op_arith.signed_vs1 = 1'b1;
             end
 
             spatz_riscv_instr::VCOMPRESS_VM: begin

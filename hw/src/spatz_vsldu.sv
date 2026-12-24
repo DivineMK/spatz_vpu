@@ -100,8 +100,11 @@ module spatz_vsldu
       default: begin
         spatz_req_d.vl     = spatz_req_i.vl << MAXEW;
         spatz_req_d.vstart = spatz_req_i.vstart << MAXEW;
-        if (spatz_req_i.op_sld.vmv && spatz_req_i.op_sld.insert)
-          spatz_req_d.rs1 = spatz_req_i.rs1;
+        if (spatz_req_i.op_sld.vmv && spatz_req_i.op_sld.insert) begin
+          // vmv sign-extend, vfmv uses the full FP operand
+          if (spatz_req_i.op_arith.signed_vs1)
+            spatz_req_d.rs1 = elen_t'($signed(spatz_req_i.rs1[31:0]));
+        end
       end
     endcase
   end: proc_spatz_req
