@@ -627,7 +627,8 @@ module spatz_fpu_sequencer
     // Default values
     fp_lsu_qtag    = fd;
     fp_lsu_qwrite  = is_store;
-    fp_lsu_qsigned = 1'b0;
+    // The LSU uses the extension enable to NaN-box narrow loads into the FPR.
+    fp_lsu_qsigned = is_load;
 `ifdef MEMPOOL_SPATZ
     // MemPool Spatz passes the pre-computed address in data_argb.
     fp_lsu_qaddr   = issue_req_i.data_argb;
