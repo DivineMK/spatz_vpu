@@ -219,6 +219,16 @@ module spatz_vfu
   // Is this the last request?
   logic last_request;
 
+  logic fpu_proc_divsqrt_d, fpu_proc_divsqrt_q;
+  spatz_id_t fpu_proc_id_d, fpu_proc_id_q;
+  `FF(fpu_proc_divsqrt_q, fpu_proc_divsqrt_d, 1'b0)
+  `FF(fpu_proc_id_q,  fpu_proc_id_d,  '0)
+
+  logic [N_FPU-1:0] fpu_in_pending;
+  logic fpu_inflight;
+
+  logic latency_problem;
+
   // Reduction state
   typedef enum logic [3:0] {
     Reduction_NormalExecution,
@@ -312,6 +322,12 @@ module spatz_vfu
       // Update narrowing information
       narrowing_upper_d = narrowing_upper_q ^ spatz_req.op_arith.is_narrowing;
       widening_upper_d  = widening_upper_q ^ (spatz_req.op_arith.widen_vs1 || spatz_req.op_arith.widen_vs2); // toggle the signal if requires widening
+      fpu_proc_divsqrt_d = fpu_proc_divsqrt_q;
+      fpu_proc_id_d  = fpu_proc_id_q;
+      if (is_fpu_insn) begin
+        fpu_proc_divsqrt_d = is_divsqrt_insn;
+        fpu_proc_id_d  = spatz_req.id;
+      end
     end
 
     // Current state of the VFU
@@ -337,6 +353,8 @@ module spatz_vfu
               state_d = VFU_RunningIPU;
               stall   = 1'b1;
             end
+            else if (!divsqrt_shared_active && latency_problem)
+              stall = 1'b1;
         end
         default:;
       endcase
@@ -534,6 +552,9 @@ module spatz_vfu
   logic [N_FU*ELEN-1:0]  fpu_result;
   logic [N_FU*ELENB-1:0] fpu_result_valid;
   logic [N_FU*ELENB-1:0] fpu_in_ready;
+
+  assign latency_problem = fpu_inflight && (spatz_req.id != fpu_proc_id_q) && fpu_proc_divsqrt_q;
+  assign fpu_inflight = is_fpu_busy || |fpu_in_pending;
 
   // Valid bytes in current VRF word
   logic [$clog2(MAXVL*8+1)-1:0] remaining_bytes;
@@ -1889,8 +1910,10 @@ assign vfcmp_result_accepted = result_tag.is_cmp && fu_word_complete && result_r
       fpu_req_t spatz_fpu_req, dca_fpu_req, muxed_fpu_req;
       fpu_rsp_t spatz_fpu_rsp, dca_fpu_rsp, muxed_fpu_rsp;
 
+      logic fpu_in_valid_q;
       logic fpu_result_ready;
       assign fpu_result_ready = (fpu == 0 && divsqrt_shared_active)? divsqrt_shared_ready : result_ready;
+      assign fpu_in_pending[fpu] = fpu_in_valid_q;
 
       // Pack Spatz' FPU request
       assign spatz_fpu_req.q_valid        = spatz_req_valid && operands_ready && (!spatz_req.op_arith.is_scalar || fpu == 0) && is_fpu_insn
@@ -1955,7 +1978,6 @@ assign vfcmp_result_accepted = result_tag.is_cmp && fu_word_complete && result_r
 
       // Cut the FPU request channel
       fpu_req_chan_t fpu_req_q;
-      logic fpu_in_valid_q;
       logic fpu_in_ready_d;
 
       `FFL(fpu_req_q, muxed_fpu_req.q, muxed_fpu_req.q_valid && muxed_fpu_rsp.q_ready, '{
