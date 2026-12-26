@@ -105,10 +105,26 @@ module spatz_mem_demux #(
 
   spatz_axi_req_chan_t                            axi_req_mux_data;
   logic                                           axi_req_mux_valid;
-  vlsu_id_t req_owner, rsp_owner, axi_rsp_owner;
+  logic                                           axi_req_is_write;
+  logic                                           axi_req_mux_accept;
+  logic                                           axi_write_beat_accept;
+  logic                                           axi_read_rsp_accept;
+  vlsu_id_t req_owner, rsp_owner;
   logic rsp_owner_valid, rsp_owner_ready;
 
   assign axi_req_o = '{q: axi_req_mux_data, q_valid: axi_req_mux_valid};
+
+  // Every active lane in a VLSU group carries the same write direction.
+  always_comb begin : proc_axi_req_is_write
+    axi_req_is_write = 1'b0;
+    for (int p = 0; p < NrPorts; p++) begin
+      axi_req_is_write |= axi_req_mux_data.mask[p] && axi_req_mux_data.chan[p].write;
+    end
+  end
+
+  assign axi_req_mux_accept    = axi_req_mux_valid && axi_rsp_i.q_ready;
+  assign axi_write_beat_accept = axi_req_mux_accept && axi_req_is_write;
+  assign axi_read_rsp_accept   = |axi_rsp_i.p_valid;
 
   //////////////////////////////////////////////
   // Per-VLSU TCDM passthrough and AXI FIFO
@@ -182,8 +198,8 @@ module spatz_mem_demux #(
     // Track per-VLSU AXI beats in flight so one VLSU on AXI never blocks
     // another VLSU from issuing to TCDM.
     assign axi_req_accept = spatz_axi_req_valid_d[fu] && spatz_axi_req_ready_d[fu];
-    assign axi_beat_done = (axi_rsp_i.write_beat_accept && (req_owner == vlsu_id_t'(fu))) ||
-                           (axi_rsp_i.rsp_accept && (rsp_owner == vlsu_id_t'(fu)));
+    assign axi_beat_done = (axi_write_beat_accept && (req_owner == vlsu_id_t'(fu))) ||
+                           (axi_read_rsp_accept && (rsp_owner == vlsu_id_t'(fu)));
     assign axi_cnt_en = axi_req_accept ^ axi_beat_done;
     assign axi_cnt_down = axi_beat_done && !axi_req_accept;
     assign vlsu_axi_idle[fu] = (vlsu_axi_inflight_cnt == '0);
@@ -220,7 +236,7 @@ module spatz_mem_demux #(
       assign tcdm_request_accept[p] = tcdm_req_o[fu*NrPorts+p].q_valid && tcdm_rsp[fu][p].q_ready;
 
       assign spatz_rsp_chan_o[fu*NrPorts + p].data = axi_rsp_valid[fu][p] ?
-          axi_rsp_i.rsp_chan[p].data : tcdm_rsp[fu][p].p.data;
+          axi_rsp_i.p[p].data : tcdm_rsp[fu][p].p.data;
       assign spatz_rsp_valid_o[fu*NrPorts + p] = axi_rsp_valid[fu][p] ?
           1'b1 : tcdm_rsp[fu][p].p_valid;
     end
@@ -235,7 +251,7 @@ module spatz_mem_demux #(
     logic axi_order_ready;
     // Pop program-order lock at the instruction's last beat so consecutive
     // same-direction ops pipeline without draining.
-    assign axi_order_ready = axi_req_mux_valid && axi_req_mux_data.last && axi_rsp_i.req_accept;
+    assign axi_order_ready = axi_req_mux_accept && axi_req_mux_data.last;
 
     cc_stream_fifo_optimal_wrap #(
         .Depth (AxiOrderDepth),
@@ -264,7 +280,7 @@ module spatz_mem_demux #(
         .inp_sel_i  (req_owner),
         .oup_data_o (axi_req_mux_data),
         .oup_valid_o(axi_req_mux_valid),
-        .oup_ready_i(axi_rsp_i.req_accept)
+        .oup_ready_i(axi_rsp_i.q_ready)
     );
 
     // This is in sync with tcdm_narrow_join's i_rsp_mask_fifo
@@ -278,19 +294,20 @@ module spatz_mem_demux #(
         .flush_i(1'b0),
         .usage_o(  /* unused */),
         .data_i (req_owner),
-        .valid_i(axi_rsp_i.req_accept && !axi_rsp_i.write_beat_accept),
+        .valid_i(axi_req_mux_accept && !axi_req_is_write),
         .ready_o(rsp_owner_ready),
         .data_o (rsp_owner),
         .valid_o(rsp_owner_valid),
-        .ready_i(axi_rsp_i.rsp_accept)
+        .ready_i(axi_read_rsp_accept)
     );
 
-    // AXI write use req_owner directly, AXI read use rsp_owner
-    assign axi_rsp_owner = axi_rsp_i.write_beat_accept ? req_owner : rsp_owner;
-
+    // Write acks are generated locally at accept (req_owner); p_valid is reads only (rsp_owner).
     for (genvar fu = 0; fu < NumVlsu; fu++) begin : gen_axi_rsp_steer
       for (genvar p = 0; p < NrPorts; p++) begin : gen_axi_rsp_port
-        assign axi_rsp_valid[fu][p] = axi_rsp_i.rsp_valid[p] && (axi_rsp_owner == vlsu_id_t'(fu));
+        assign axi_rsp_valid[fu][p] =
+            (axi_write_beat_accept && axi_req_mux_data.mask[p] &&
+             (req_owner == vlsu_id_t'(fu))) ||
+            (axi_rsp_i.p_valid[p] && (rsp_owner == vlsu_id_t'(fu)));
       end
     end
 
@@ -298,21 +315,21 @@ module spatz_mem_demux #(
     // i_rsp_mask_fifo stays in sync, because backpressure logic is handled by
     // i_rsp_mask_fifo and not repeated here
     `ASSERT(RspOwnerReady_A,
-            (axi_rsp_i.req_accept && !axi_rsp_i.write_beat_accept) |-> rsp_owner_ready)
-    `ASSERT(RspOwnerValid_A, axi_rsp_i.rsp_accept |-> rsp_owner_valid)
+            (axi_req_mux_accept && !axi_req_is_write) |-> rsp_owner_ready)
+    `ASSERT(RspOwnerValid_A, axi_read_rsp_accept |-> rsp_owner_valid)
   end else begin : gen_axi_single
     assign axi_order_ready_o        = 1'b1;
     assign axi_order_valid          = 1'b0;
     assign req_owner                = '0;
     assign rsp_owner                = '0;
-    assign axi_rsp_owner            = '0;
     assign rsp_owner_valid          = 1'b0;
     assign rsp_owner_ready          = 1'b1;
     assign axi_req_mux_valid        = spatz_axi_req_valid_q[0];
     assign axi_req_mux_data         = spatz_axi_req_q[0];
-    assign spatz_axi_req_ready_q[0] = spatz_axi_req_valid_q[0] && axi_rsp_i.req_accept;
+    assign spatz_axi_req_ready_q[0] = axi_req_mux_accept;
     for (genvar p = 0; p < NrPorts; p++) begin : gen_axi_rsp_port
-      assign axi_rsp_valid[0][p] = axi_rsp_i.rsp_valid[p];
+      assign axi_rsp_valid[0][p] =
+          (axi_write_beat_accept && axi_req_mux_data.mask[p]) || axi_rsp_i.p_valid[p];
     end
   end
 

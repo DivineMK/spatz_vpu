@@ -88,11 +88,9 @@ module spatz_mem_if #(
 
   // Grouped rsp sidebands
   typedef struct packed {
-    logic                          req_accept;
-    logic                          write_beat_accept;
-    logic                          rsp_accept;
-    spatz_rsp_chan_t [NrPorts-1:0] rsp_chan;
-    logic [NrPorts-1:0]            rsp_valid;
+    logic                          q_ready;
+    spatz_rsp_chan_t [NrPorts-1:0] p;
+    logic [NrPorts-1:0]            p_valid;
     logic                          busy;
   } spatz_axi_rsp_t;
 
