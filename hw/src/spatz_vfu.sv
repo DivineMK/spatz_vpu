@@ -591,7 +591,7 @@ module spatz_vfu
   logic [VLEN-1:0] cmp_mask_dst_q;
   assign cmp_mask_dst_q = {cmp_mask_dst_hi_q, cmp_mask_dst_lo_q};
 
-    // The signal to choose comparison instructions  
+    // The signal to choose comparison instructions
   logic is_cmp_req;
   assign is_cmp_req = (spatz_req.op == VFCMP) || spatz_req.op inside {VMSEQ, VMSNE, VMSLT, VMSLTU, VMSLE, VMSLEU, VMSGT, VMSGTU};
 
@@ -1054,9 +1054,10 @@ module spatz_vfu
                                   spatz_req.vtype.vsew == EW_16 ? vrf_rdata_i[0][15:0] :
                                   spatz_req.vtype.vsew == EW_32 ? vrf_rdata_i[0][31:0] : vrf_rdata_i[0][63:0];
         end else if (spatz_req.op inside {VFMINMAX, VAND, VOR, VMAX, VMAXU, VMIN, VMINU}) begin
-          reduction_scalar_data = spatz_req.vtype.vsew == EW_8  ? {32{vrf_rdata_i[0][ 7:0]}} :
-                                  spatz_req.vtype.vsew == EW_16 ? {16{vrf_rdata_i[0][15:0]}} :
-                                  spatz_req.vtype.vsew == EW_32 ? { 8{vrf_rdata_i[0][31:0]}} : {4{vrf_rdata_i[0][63:0]}};
+          reduction_scalar_data = spatz_req.vtype.vsew == EW_8  ? {(VRFWordWidth/8){vrf_rdata_i[0][ 7:0]}} :
+                                  spatz_req.vtype.vsew == EW_16 ? {(VRFWordWidth/16){vrf_rdata_i[0][15:0]}} :
+                                  spatz_req.vtype.vsew == EW_32 ? {(VRFWordWidth/32){vrf_rdata_i[0][31:0]}} :
+                                                                  {(VRFWordWidth/64){vrf_rdata_i[0][63:0]}};
         end
 
         // verilator lint_off SELRANGE
