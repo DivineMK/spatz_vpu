@@ -398,7 +398,7 @@ module spatz_vfu
 
   logic [N_FPU-1:0] fpu_busy_d;
 
-  status_t [N_FPU-1:0] fpu_status_q;
+  status_t [N_FPU-1:0] fpu_status_d, fpu_status_q;
 
   always_comb begin: gen_decoder
       fpu_op           = fpnew_pkg::FMADD;
@@ -1904,7 +1904,8 @@ assign vfcmp_result_accepted = result_tag.is_cmp && fu_word_complete && result_r
       assign fpu_result_valid[fpu*ELENB +: ELENB] = {ELENB{spatz_fpu_rsp.p_valid}};
       assign fpu_result[fpu*ELEN +: ELEN]         = spatz_fpu_rsp.p.result;
       // Only latch the status when the completing result is routed to Spatz.
-      `FFL(fpu_status_q[fpu], spatz_fpu_rsp.p.status, spatz_fpu_rsp.p_valid, '0)
+      assign fpu_status_d[fpu] = spatz_fpu_rsp.p_valid ? spatz_fpu_rsp.p.status : '0;
+      `FF(fpu_status_q[fpu], fpu_status_d[fpu], '0)
 
       // Mux FPU requests from Spatz and DCA
       if (EnableDca) begin : gen_dca_mux
