@@ -49,7 +49,10 @@ module spatz import spatz_pkg::*; import rvv_pkg::*; import fpnew_pkg::*; import
     /// Enable external Direct Compute Access requests into the FPU lanes.
     parameter bit                           EnableDca           = 1'b0,
     // Derived parameters. DO NOT CHANGE!
-    parameter int                  unsigned NumOutstandingLoads = 8,
+    parameter int                  unsigned NumOutstandingLoads     = 8,
+    parameter int                  unsigned VlsuNumOutstandingLoads = NumOutstandingLoads,
+    parameter int                  unsigned VlsuDataBufDepth        = VlsuNumOutstandingLoads,
+    parameter int                  unsigned TcdmRespLatency         = 1,
     // Fence counter capacity = max concurrent outstanding memory ops
     localparam int                 unsigned VlsuFenceCnt        = NrMemPorts * NumOutstandingLoads,
     localparam int                 unsigned NumVlsu             = DualVlsu ? 2 : 1,
@@ -99,6 +102,7 @@ module spatz import spatz_pkg::*; import rvv_pkg::*; import fpnew_pkg::*; import
     input  logic                                           axi_order_ready_i,
     input  spatz_mem_rsp_t   [NrMemPorts-1:0]              spatz_mem_rsp_i,
     input  logic             [NrMemPorts-1:0] spatz_mem_rsp_valid_i,
+    output logic             [NrMemPorts-1:0]              spatz_mem_rsp_ready_o,
     // Memory Finished
     output logic             [1:0]            spatz_mem_finished_o,
     output logic             [1:0]            spatz_mem_str_finished_o,
@@ -819,6 +823,7 @@ module spatz import spatz_pkg::*; import rvv_pkg::*; import fpnew_pkg::*; import
   assign spatz_mem_last_o = '0;
   assign axi_order_valid_o = 1'b0;
   assign axi_order_id_o = '0;
+  assign spatz_mem_rsp_ready_o = '1;
 
   spatz_doublebw_vlsu #(
     .NrMemPorts      (NrMemPorts      ),
@@ -862,14 +867,17 @@ module spatz import spatz_pkg::*; import rvv_pkg::*; import fpnew_pkg::*; import
 `else
   if (DualVlsu) begin : gen_dual_vlsu
     spatz_dual_vlsu #(
-      .NumVlsu          (NumVlsu        ),
-      .NrMemPorts       (NrMemPorts     ),
-      .AddrWidth        (AddrWidth      ),
-      .TcdmAddrWidth    (TcdmAddrWidth  ),
-      .TCDMAliasEnable  (TCDMAliasEnable),
-      .TCDMAliasStart   (TCDMAliasStart ),
-      .spatz_mem_req_t  (spatz_mem_req_t),
-      .spatz_mem_rsp_t  (spatz_mem_rsp_t)
+      .NumVlsu           (NumVlsu                ),
+      .NrMemPorts        (NrMemPorts             ),
+      .NrOutstandingLoads(VlsuNumOutstandingLoads),
+      .BufDepth          (VlsuDataBufDepth       ),
+      .TcdmRespLatency   (TcdmRespLatency        ),
+      .AddrWidth         (AddrWidth              ),
+      .TcdmAddrWidth     (TcdmAddrWidth  ),
+      .TCDMAliasEnable   (TCDMAliasEnable),
+      .TCDMAliasStart    (TCDMAliasStart ),
+      .spatz_mem_req_t   (spatz_mem_req_t),
+      .spatz_mem_rsp_t   (spatz_mem_rsp_t)
     ) i_vlsu (
       .clk_i                   (clk_i                                                ),
       .rst_ni                  (rst_ni                                               ),
@@ -909,6 +917,7 @@ module spatz import spatz_pkg::*; import rvv_pkg::*; import fpnew_pkg::*; import
       .spatz_mem_last_o        (spatz_mem_last_o                                     ),
       .spatz_mem_rsp_i         (spatz_mem_rsp_i                                      ),
       .spatz_mem_rsp_valid_i   (spatz_mem_rsp_valid_i                                ),
+      .spatz_mem_rsp_ready_o   (spatz_mem_rsp_ready_o                                ),
       .spatz_mem_finished_o    (spatz_mem_finished                                   ),
       .spatz_mem_str_finished_o(spatz_mem_str_finished                               ),
       .axi_order_valid_o       (axi_order_valid_o                                    ),
@@ -920,9 +929,12 @@ module spatz import spatz_pkg::*; import rvv_pkg::*; import fpnew_pkg::*; import
     assign axi_order_id_o    = '0;
 
     spatz_vlsu #(
-      .NrMemPorts      (NrMemPorts      ),
-      .spatz_mem_req_t (spatz_mem_req_t ),
-      .spatz_mem_rsp_t (spatz_mem_rsp_t )
+      .NrMemPorts        (NrMemPorts             ),
+      .NrOutstandingLoads(VlsuNumOutstandingLoads),
+      .BufDepth          (VlsuDataBufDepth       ),
+      .TcdmRespLatency   (TcdmRespLatency        ),
+      .spatz_mem_req_t   (spatz_mem_req_t        ),
+      .spatz_mem_rsp_t   (spatz_mem_rsp_t        )
     ) i_vlsu (
       .clk_i                   (clk_i                                                ),
       .rst_ni                  (rst_ni                                               ),
@@ -955,6 +967,7 @@ module spatz import spatz_pkg::*; import rvv_pkg::*; import fpnew_pkg::*; import
       .spatz_mem_last_o        (spatz_mem_last_o[0]                                  ),
       .spatz_mem_rsp_i         (spatz_mem_rsp_i                                      ),
       .spatz_mem_rsp_valid_i   (spatz_mem_rsp_valid_i                                ),
+      .spatz_mem_rsp_ready_o   (spatz_mem_rsp_ready_o                                ),
       .spatz_mem_finished_o    (spatz_mem_finished[0]                                ),
       .spatz_mem_str_finished_o(spatz_mem_str_finished[0]                            )
     );

@@ -25,6 +25,8 @@ module spatz_dual_vlsu
     // Similar to spatz_vlsu
     parameter  int unsigned NrMemPorts         = 16,
     parameter  int unsigned NrOutstandingLoads = 16,
+    parameter  int unsigned BufDepth           = NrOutstandingLoads,
+    parameter  int unsigned TcdmRespLatency    = 1,
     parameter  type         spatz_mem_req_t    = logic,
     parameter  type         spatz_mem_rsp_t    = logic,
     // Derived parameters. DO NOT CHANGE!
@@ -64,6 +66,7 @@ module spatz_dual_vlsu
     // Memory response
     input  spatz_mem_rsp_t [ NrMemPorts-1:0]                 spatz_mem_rsp_i,
     input  logic           [ NrMemPorts-1:0]                 spatz_mem_rsp_valid_i,
+    output logic           [ NrMemPorts-1:0]                 spatz_mem_rsp_ready_o,
     // Memory finished
     // load = last request enters vrf_req
     // store = last request leaves spatz_mem_req
@@ -134,6 +137,8 @@ module spatz_dual_vlsu
     spatz_vlsu #(
         .NrMemPorts        (PortsPerVlsu),
         .NrOutstandingLoads(NrOutstandingLoads),
+        .BufDepth          (BufDepth),
+        .TcdmRespLatency   (TcdmRespLatency),
         .spatz_mem_req_t   (spatz_mem_req_t),
         .spatz_mem_rsp_t   (spatz_mem_rsp_t)
     ) i_vlsu (
@@ -163,6 +168,7 @@ module spatz_dual_vlsu
         .spatz_mem_last_o        (spatz_mem_last_o[fu]),
         .spatz_mem_rsp_i         (spatz_mem_rsp_i[fu*PortsPerVlsu+:PortsPerVlsu]),
         .spatz_mem_rsp_valid_i   (spatz_mem_rsp_valid_i[fu*PortsPerVlsu+:PortsPerVlsu]),
+        .spatz_mem_rsp_ready_o   (spatz_mem_rsp_ready_o[fu*PortsPerVlsu+:PortsPerVlsu]),
         .spatz_mem_finished_o    (spatz_mem_finished_o[fu]),
         .spatz_mem_str_finished_o(spatz_mem_str_finished_o[fu])
     );

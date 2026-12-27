@@ -61,6 +61,7 @@ module spatz_axi_if #(
 
   logic join_req_accept;
   logic read_rsp_mask_valid;
+  logic join_wide_rsp_ready;
   // write_busy includes pending AXI B responses (for FENCE and R/W ordering)
   // write_w_busy includes only the active W stream
   logic write_busy;
@@ -109,11 +110,13 @@ module spatz_axi_if #(
   ) i_spatz_narrow_join (
       .clk_i,
       .rst_ni,
-      .narrow_req_i    (spatz_join_slv_req),
-      .narrow_rsp_o    (spatz_join_slv_rsp),
-      .wide_req_o      (join_wide_req),
-      .wide_rsp_i      (join_wide_rsp),
-      .rsp_mask_valid_o(read_rsp_mask_valid)
+      .narrow_req_i      (spatz_join_slv_req),
+      .narrow_rsp_o      (spatz_join_slv_rsp),
+      .narrow_rsp_ready_i(sel_req.p_ready),
+      .wide_req_o        (join_wide_req),
+      .wide_rsp_i        (join_wide_rsp),
+      .wide_rsp_ready_o  (join_wide_rsp_ready),
+      .rsp_mask_valid_o  (read_rsp_mask_valid)
   );
 
   // Aligned request/response between the realigner and the converter.
@@ -153,7 +156,7 @@ module spatz_axi_if #(
       .up_contiguous_i(sel_req.q.contiguous),
       .up_last_i(sel_req.q.last),  // used for assertion
       .up_rsp_o(join_wide_rsp),
-      .up_rsp_ready_i(read_rsp_mask_valid),
+      .up_rsp_ready_i(join_wide_rsp_ready),
       .dn_req_o(spatz_wide_req),
       .dn_len_beats_o(spatz_wide_len_beats),
       .dn_rsp_i(spatz_wide_rsp),

@@ -18,11 +18,15 @@ module spatz_vlsu
   import cc_pkg::idx_width; #(
     parameter int unsigned   NrMemPorts         = 1,
     parameter int unsigned   NrOutstandingLoads = 16,
+    parameter int unsigned   BufDepth           = NrOutstandingLoads,
+    parameter int unsigned   TcdmRespLatency    = 1,
     // Memory request
     parameter  type          spatz_mem_req_t    = logic,
     parameter  type          spatz_mem_rsp_t    = logic,
     // Dependant parameters. DO NOT CHANGE!
     localparam int unsigned  IdWidth            = idx_width(NrOutstandingLoads),
+    localparam int unsigned  RobUsageWidth      = cc_pkg::cnt_width(BufDepth),
+    localparam int unsigned  PendingCntWidth    = cc_pkg::cnt_width(NrOutstandingLoads),
     localparam int unsigned  BytesWidth         = $bits(vlen_t)
   ) (
     input  logic                            clk_i,
@@ -56,6 +60,7 @@ module spatz_vlsu
     //  Memory Response
     input  spatz_mem_rsp_t [NrMemPorts-1:0] spatz_mem_rsp_i,
     input  logic           [NrMemPorts-1:0] spatz_mem_rsp_valid_i,
+    output logic           [NrMemPorts-1:0] spatz_mem_rsp_ready_o,
     // Memory Finished
     output logic                            spatz_mem_finished_o,
     output logic                            spatz_mem_str_finished_o
@@ -200,8 +205,8 @@ module spatz_vlsu
   `FF(state_q, state_d, VLSU_RunningLoad)
 
 
-  id_t [NrMemPorts-1:0] store_count_q;
-  id_t [NrMemPorts-1:0] store_count_d;
+  logic [NrMemPorts-1:0][PendingCntWidth-1:0] store_count_q;
+  logic [NrMemPorts-1:0][PendingCntWidth-1:0] store_count_d;
 
   for (genvar port = 0; port < NrMemPorts; port++) begin: gen_store_count_q
     `FF(store_count_q[port], store_count_d[port], '0)
@@ -245,6 +250,7 @@ module spatz_vlsu
   id_t   [NrMemPorts-1:0] rob_id;
   logic  [NrMemPorts-1:0] rob_full;
   logic  [NrMemPorts-1:0] rob_empty;
+  logic  [NrMemPorts-1:0][RobUsageWidth-1:0] rob_usage;
 
   // The reorder buffer decouples the memory side from the register file side.
   // All elements from one side to the other go through it.
@@ -270,8 +276,8 @@ module spatz_vlsu
     );
 `else
     cc_fifo #(
-      .DataWidth(ELEN              ),
-      .Depth     (NrOutstandingLoads)
+      .DataWidth(ELEN    ),
+      .Depth    (BufDepth)
     ) i_reorder_buffer (
       .clk_i     (clk_i           ),
       .rst_ni    (rst_ni          ),
@@ -283,9 +289,14 @@ module spatz_vlsu
       .pop_i     (rob_pop[port]   ),
       .full_o    (rob_full[port]  ),
       .empty_o   (rob_empty[port] ),
-      .usage_o   (/* Unused */    )
+      .usage_o   (rob_usage[port] )
     );
     assign rob_rvalid[port] = !rob_empty[port];
+    // Reserve TcdmRoundTripDelay + 1 slots in the ROB because TCDM dont have rsp_ready_i
+    // TcdmRoundTripDelay = TcdmRespLatency, other paths are all combinational
+    // conservatively +1 slot because rob_usage is registered
+    assign spatz_mem_rsp_ready_o[port] =
+        (rob_usage[port] <= RobUsageWidth'(BufDepth - TcdmRespLatency - 1));
 `endif
   end: gen_rob
 
@@ -956,23 +967,24 @@ module spatz_vlsu
 
   // bypass offset queue for unit stride ops
   logic mem_req_uses_offset_queue, commit_uses_offset_queue;
-  assign mem_req_uses_offset_queue = mem_is_strided || mem_is_indexed;
-  assign commit_uses_offset_queue = commit_insn_q.is_strided || commit_insn_q.is_indexed;
+  assign mem_req_uses_offset_queue = !mem_is_unit_strided;
+  assign commit_uses_offset_queue = !commit_insn_q.is_unit_strided;
 
   for (genvar port = 0; port < NrMemPorts; port++) begin : gen_offset_queue
     cc_fifo #(
-      .DataWidth(int'(MAXEW)       ),
-      .Depth     (NrOutstandingLoads)
+      .DataWidth(int'(MAXEW)),
+      .Depth    (BufDepth   )
     ) i_offset_queue (
       .clk_i     (clk_i                                                                                        ),
       .rst_ni    (rst_ni                                                                                       ),
       .flush_i   (1'b0                                                                                         ),
       .empty_o   (/* Unused */                                                                                 ),
       .full_o    (offset_queue_full[port]                                                                      ),
-      .push_i    (spatz_mem_req_valid_d[port] && spatz_mem_req_ready[port] && mem_is_load && !split_phase_q[port]),
+      .push_i    (spatz_mem_req_valid_d[port] && spatz_mem_req_ready[port] && mem_is_load &&
+                  !split_phase_q[port] && mem_req_uses_offset_queue),
       .data_i    (mem_req_addr_offset[port]                                                                    ),
       .data_o    (vreg_addr_offset[port]                                                                       ),
-      .pop_i     (load_rob_pop[port]                                                                           ),
+      .pop_i     (load_rob_pop[port] && commit_uses_offset_queue),
       .usage_o   (/* Unused */                                                                                 )
     );
   end: gen_offset_queue
@@ -1340,6 +1352,7 @@ module spatz_vlsu
   `FF(rsp_buffer_q, rsp_buffer_d, '0)
 
   addr_offset_t [NrMemPorts-1:0] rsp_split_offset;
+  logic         [NrMemPorts-1:0] split_queue_full;
 
   for (genvar port = 0; port < NrMemPorts; port++) begin: gen_split_queue
     cc_fifo #(
@@ -1353,7 +1366,7 @@ module spatz_vlsu
       .data_i({mem_crosses_boundary[port], mem_req_addr_offset[port]}),
       .pop_i(rob_push[port] && (state_q == VLSU_RunningLoad || state_q == VLSU_ReadingV0_t)),
       .data_o({rsp_is_split[port], rsp_split_offset[port]}),
-      .empty_o(), .full_o(), .usage_o()
+      .empty_o(), .full_o(split_queue_full[port]), .usage_o()
     );
   end
 
@@ -1410,8 +1423,9 @@ module spatz_vlsu
   logic [NrMemPorts-1:0]                   mem_req_last;
 
   // Number of pending requests
-  logic [NrMemPorts-1:0][idx_width(NrOutstandingLoads):0] mem_pending_d, mem_pending_q;
+  logic [NrMemPorts-1:0][PendingCntWidth-1:0] mem_pending_d, mem_pending_q;
   logic [NrMemPorts-1:0] mem_pending;
+  logic [NrMemPorts-1:0] mem_pending_full;
   `FF(mem_pending_q, mem_pending_d, '{default: '0})
   always_comb begin : proc_load_mem_pending
     // Maintain state
@@ -1419,6 +1433,7 @@ module spatz_vlsu
 
     for (int port = 0; port < NrMemPorts; port++) begin
       mem_pending[port] = mem_pending_q[port] != '0;
+      mem_pending_full[port] = (mem_pending_q[port] >= PendingCntWidth'(NrOutstandingLoads));
 
       // New request sent
       if (mem_is_load && spatz_mem_req_valid_d[port] && spatz_mem_req_ready[port] && !split_phase_q[port])
@@ -1676,7 +1691,11 @@ module spatz_vlsu
           end
         end
 
-        if (!rob_full[port] && !offset_queue_full[port] && mem_operation_valid[port]) begin
+        // Bypass for split_phase_q=1 because the buffers are not used
+        // Bypass offset_queue_full if !mem_req_uses_offset_queue
+        if ((split_phase_q[port] || (!mem_pending_full[port] &&
+             !(mem_req_uses_offset_queue && offset_queue_full[port]))) &&
+            mem_operation_valid[port]) begin
           rob_req_id[port]     = spatz_mem_req_ready[port] & spatz_mem_req_valid_d[port];
           mem_req_lvalid[port] = (!mem_is_indexed || (vrf_rvalid_i[1] && mem_idx_word_ok[port])) &&
                                  mem_spatz_req.op_mem.is_load &&
@@ -1977,6 +1996,9 @@ module spatz_vlsu
 
   if (NrMemPorts != 2**$clog2(NrMemPorts))
     $error("[spatz_vlsu] The NrMemPorts parameter needs to be a power of two");
+
+  `ASSERT_INIT(BufCoversTcdmLatency, (BufDepth > TcdmRespLatency))
+  `ASSERT_INIT(OutstandingCoversBuf, (NrOutstandingLoads >= BufDepth))
 
   `ASSERT(VlsuNonEmptyOp_A,
           spatz_req_valid_i && (spatz_req_i.ex_unit == LSU) |->

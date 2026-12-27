@@ -62,6 +62,7 @@ module spatz_mem_if #(
     output logic                                              axi_order_ready_o,
     output spatz_rsp_chan_t [ TotalPorts-1:0]                 spatz_rsp_chan_o,
     output logic            [ TotalPorts-1:0]                 spatz_rsp_valid_o,
+    input  logic            [ TotalPorts-1:0]                 spatz_rsp_ready_i,
 
     output tcdm_req_t [TotalPorts-1:0] tcdm_req_o,
     input  tcdm_rsp_t [TotalPorts-1:0] tcdm_rsp_i,
@@ -84,6 +85,7 @@ module spatz_mem_if #(
   typedef struct packed {
     spatz_axi_req_chan_t q;
     logic                q_valid;
+    logic [NrPorts-1:0]  p_ready;
   } spatz_axi_req_t;
 
   // Grouped rsp sidebands
@@ -133,6 +135,7 @@ module spatz_mem_if #(
       .axi_order_ready_o     (axi_order_ready_o),
       .spatz_rsp_chan_o      (spatz_rsp_chan_o),
       .spatz_rsp_valid_o     (spatz_rsp_valid_o),
+      .spatz_rsp_ready_i     (spatz_rsp_ready_i),
       .tcdm_req_o            (tcdm_req_o),
       .tcdm_rsp_i            (tcdm_rsp_i),
       .axi_req_o             (axi_req[0]),

@@ -55,6 +55,7 @@ module spatz_mem_demux #(
     output logic                                              axi_order_ready_o,
     output spatz_rsp_chan_t [ TotalPorts-1:0]                 spatz_rsp_chan_o,
     output logic            [ TotalPorts-1:0]                 spatz_rsp_valid_o,
+    input  logic            [ TotalPorts-1:0]                 spatz_rsp_ready_i,
 
     output tcdm_req_t [TotalPorts-1:0] tcdm_req_o,
     input  tcdm_rsp_t [TotalPorts-1:0] tcdm_rsp_i,
@@ -102,6 +103,13 @@ module spatz_mem_demux #(
   // AXI rsp
   tcdm_rsp_t           [NumVlsu-1:0][NrPorts-1:0] tcdm_rsp;
   logic                [NumVlsu-1:0][NrPorts-1:0] axi_rsp_valid;
+  logic                [NumVlsu-1:0][NrPorts-1:0] spatz_rsp_ready;
+
+  // signal to hold req_valid when the VLSU rsp_ready deasserts before
+  // TCDM accept the req
+  logic                [NumVlsu-1:0][NrPorts-1:0] tcdm_req_pending_d;
+  logic                [NumVlsu-1:0][NrPorts-1:0] tcdm_req_pending_q;
+  `FF(tcdm_req_pending_q, tcdm_req_pending_d, '0)
 
   spatz_axi_req_chan_t                            axi_req_mux_data;
   logic                                           axi_req_mux_valid;
@@ -111,8 +119,6 @@ module spatz_mem_demux #(
   logic                                           axi_read_rsp_accept;
   vlsu_id_t req_owner, rsp_owner;
   logic rsp_owner_valid, rsp_owner_ready;
-
-  assign axi_req_o = '{q: axi_req_mux_data, q_valid: axi_req_mux_valid};
 
   // Every active lane in a VLSU group carries the same write direction.
   always_comb begin : proc_axi_req_is_write
@@ -137,10 +143,12 @@ module spatz_mem_demux #(
     logic                        axi_beat_done;
     logic                        axi_cnt_en;
     logic                        axi_cnt_down;
+    logic [         NrPorts-1:0] tcdm_rsp_ready;
 
     assign spatz_req[fu]       = spatz_req_chan_i[fu*NrPorts+:NrPorts];
     assign spatz_req_valid[fu] = spatz_req_valid_i[fu*NrPorts+:NrPorts];
     assign tcdm_rsp[fu]        = tcdm_rsp_i[fu*NrPorts+:NrPorts];
+    assign spatz_rsp_ready[fu] = spatz_rsp_ready_i[fu*NrPorts+:NrPorts];
     assign any_valid[fu]       = |spatz_req_valid[fu];
 
     always_comb begin : proc_destination_decode
@@ -222,11 +230,23 @@ module spatz_mem_demux #(
     assign axi_group_ready[fu] = spatz_axi_req_ready_d[fu] && !tcdm_path_busy[fu];
 
     for (genvar p = 0; p < NrPorts; p++) begin : gen_port_steer
+      // TCDM interface has no rsp_ready so we need to apply backpressure on
+      // req side (VLSU)
+      logic tcdm_req_allowed;
+      logic tcdm_req_valid;
+      // write do not have rsp so always ready
+      assign tcdm_rsp_ready[p] = spatz_req[fu][p].write || spatz_rsp_ready[fu][p];
+      // a req is issued but not yet accepted
+      assign tcdm_req_pending_d[fu][p] = tcdm_req_valid && !tcdm_rsp[fu][p].q_ready;
+      assign tcdm_req_allowed = tcdm_rsp_ready[p] || tcdm_req_pending_q[fu][p];
+      assign tcdm_req_valid =
+          spatz_req_valid[fu][p] && spatz_is_tcdm[fu] && vlsu_axi_idle[fu] &&
+          tcdm_req_allowed;
       assign spatz_req_ready_o[fu*NrPorts + p] = spatz_is_tcdm[fu] ?
-          (tcdm_rsp[fu][p].q_ready && vlsu_axi_idle[fu]) : axi_group_ready[fu];
+          (tcdm_rsp[fu][p].q_ready && vlsu_axi_idle[fu] && tcdm_req_allowed) :
+          axi_group_ready[fu];
 
-      assign tcdm_req_o[fu*NrPorts + p].q_valid =
-          spatz_req_valid[fu][p] && spatz_is_tcdm[fu] && vlsu_axi_idle[fu];
+      assign tcdm_req_o[fu*NrPorts + p].q_valid = tcdm_req_valid;
       assign tcdm_req_o[fu*NrPorts+p].q.addr = spatz_req[fu][p].addr[TcdmAddrWidth-1:0];
       assign tcdm_req_o[fu*NrPorts+p].q.write = spatz_req[fu][p].write;
       assign tcdm_req_o[fu*NrPorts+p].q.amo = spatz_req[fu][p].amo;
@@ -333,6 +353,12 @@ module spatz_mem_demux #(
     end
   end
 
+  assign axi_req_o = '{
+      q:       axi_req_mux_data,
+      q_valid: axi_req_mux_valid,
+      p_ready: spatz_rsp_ready[rsp_owner]
+  };
+
   assign vlsu_port_busy_o = (|any_valid) || (|tcdm_path_busy) ||
                             (|spatz_axi_req_valid_q) || axi_rsp_i.busy || axi_order_valid;
 
@@ -354,6 +380,10 @@ module spatz_mem_demux #(
               spatz_req_valid[fu][p] |-> (is_tcdm_addr(spatz_req[fu][p].addr) == spatz_is_tcdm[fu]))
       // only 1 path can be active at a time per VLSU, AXI or TCDM
       `ASSERT(SpatzRspMutex, !(tcdm_rsp[fu][p].p_valid && axi_rsp_valid[fu][p]))
+      // requires the upstream request/route staying valid until TCDM accept
+      `ASSERT(TcdmPendingStable_A,
+              tcdm_req_pending_q[fu][p] |->
+                  (spatz_req_valid[fu][p] && spatz_is_tcdm[fu] && vlsu_axi_idle[fu]))
     end
   end
 endmodule
