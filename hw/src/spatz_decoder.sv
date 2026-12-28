@@ -1061,6 +1061,7 @@ module spatz_decoder
         spatz_riscv_instr::VFMIN_VF,
         spatz_riscv_instr::VFMAX_VV,
         spatz_riscv_instr::VFMAX_VF,
+        spatz_riscv_instr::VFCLASS_V,
         spatz_riscv_instr::VFMERGE_VFM,
         spatz_riscv_instr::VMFEQ_VV,
         spatz_riscv_instr::VMFEQ_VF,
@@ -1207,6 +1208,11 @@ module spatz_decoder
               spatz_riscv_instr::VFMAX_VF: begin
                 spatz_req.op = VFMINMAX;
                 spatz_req.rm = fpnew_pkg::RTZ;
+              end
+
+              spatz_riscv_instr::VFCLASS_V: begin
+                spatz_req.op      = VFCLASS;
+                spatz_req.use_vs2 = 1'b0;
               end
 
               spatz_riscv_instr::VFMERGE_VFM: begin
