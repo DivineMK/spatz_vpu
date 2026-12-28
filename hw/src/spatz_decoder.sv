@@ -495,7 +495,19 @@ module spatz_decoder
             end
             OPIVX,
             OPMVX: begin
-              spatz_req.rs1 = decoder_req_i.rs1;
+              // Carry/borrow arithmetic sign-extends its scalar to SEW. Keep this
+              // off the shared bus, where it would alter addresses and FP payloads.
+              if (decoder_req_i.instr inside {
+                  spatz_riscv_instr::VADC_VXM,
+                  spatz_riscv_instr::VMADC_VX,
+                  spatz_riscv_instr::VMADC_VXM,
+                  spatz_riscv_instr::VSBC_VXM,
+                  spatz_riscv_instr::VMSBC_VX,
+                  spatz_riscv_instr::VMSBC_VXM
+                })
+                spatz_req.rs1 = elen_t'($signed(decoder_req_i.rs1[31:0]));
+              else
+                spatz_req.rs1 = decoder_req_i.rs1;
             end
             default: illegal_instr = 1'b1;
           endcase
@@ -597,7 +609,8 @@ module spatz_decoder
             spatz_riscv_instr::VADC_VVM,
             spatz_riscv_instr::VADC_VXM,
             spatz_riscv_instr::VADC_VIM: begin
-              spatz_req.op = VADC;
+              spatz_req.op                           = VADC;
+              spatz_req.op_arith.use_carry_borrow_in = 1'b1;
             end
 
             spatz_riscv_instr::VMADC_VV,
@@ -615,7 +628,8 @@ module spatz_decoder
 
             spatz_riscv_instr::VSBC_VVM,
             spatz_riscv_instr::VSBC_VXM: begin
-              spatz_req.op = VSBC;
+              spatz_req.op                           = VSBC;
+              spatz_req.op_arith.use_carry_borrow_in = 1'b1;
             end
 
             spatz_riscv_instr::VMSBC_VV,

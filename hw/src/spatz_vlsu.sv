@@ -1381,9 +1381,10 @@ module spatz_vlsu
 
     unique case (state_q)
       VLSU_RunningLoad: begin
-        if(commit_insn_valid && !commit_insn_q.vm && !v0_t_read_done)
+        if(commit_insn_valid && !commit_insn_q.vm && !v0_t_read_done
+           && (commit_insn_q.is_load || &rob_empty))
           state_d = VLSU_ReadingV0_t;
-        if (commit_insn_valid && !commit_insn_q.is_load)
+        else if (commit_insn_valid && !commit_insn_q.is_load)
           if (&rob_empty)
             state_d = VLSU_RunningStore;
       end
@@ -1398,12 +1399,12 @@ module spatz_vlsu
 
       VLSU_RunningStore: begin
         if (!store_lookahead_active_q && commit_insn_valid && !commit_insn_q.vm &&
-            !v0_t_read_done)
+            !v0_t_read_done
+            && (!commit_insn_q.is_load || (&rob_empty && !write_pending)))
           state_d = VLSU_ReadingV0_t;
-        if (!store_lookahead_active_q && commit_insn_valid && commit_insn_q.is_load)
-          if (&rob_empty)
-            if (!write_pending)
-              state_d = VLSU_RunningLoad;
+        else if (!store_lookahead_active_q && commit_insn_valid && commit_insn_q.is_load &&
+                 &rob_empty && !write_pending)
+          state_d = VLSU_RunningLoad;
       end
 
       default:;
@@ -2006,4 +2007,13 @@ module spatz_vlsu
 
   `ASSERT(VlsuNoSimultaneousLoadStoreFinish_A,
           !(load_mem_finished && str_mem_finished))
+
+  `ASSERT(VlsuNoLoadStateWhileWritePending_A,
+          !((state_q == VLSU_RunningLoad) && write_pending))
+
+  `ASSERT(VlsuDirSwitchMaskReady_A,
+          (((state_q == VLSU_RunningStore) && (state_d == VLSU_RunningLoad)) ||
+           ((state_q == VLSU_RunningLoad)  && (state_d == VLSU_RunningStore))) |->
+          (commit_insn_q.vm || v0_t_read_done))
+
 endmodule : spatz_vlsu
